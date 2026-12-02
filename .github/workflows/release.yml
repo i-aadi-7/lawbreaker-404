@@ -1,0 +1,49 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install pyinstaller certifi
+
+      - name: Run non-GPU updater and physics tests
+        run: |
+          python -c "import py_compile, pathlib; [py_compile.compile(str(p), doraise=True) for p in pathlib.Path('src').rglob('*.py')]"
+          python -u tests/test_updater.py
+
+      - name: Package LAWBREAKER_404 Windows release
+        env:
+          LAWBREAKER_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python -u scripts/package_release.py
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/LAWBREAKER_404_Windows.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

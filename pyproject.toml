@@ -1,0 +1,13 @@
+[project]
+name = "break-physics"
+version = "1.0.0"
+description = "An unfair physics-breaking rage platformer pushing Python limits with OpenGL 4.3 GPU compute shaders, 60k persistent particles, custom 2D fracture physics, and 240Hz controls."
+requires-python = ">=3.12"
+dependencies = [
+    "pygame-ce>=2.5.0",
+    "moderngl>=5.12.0",
+    "numpy>=2.0.0",
+]
+
+[project.scripts]
+break-physics = "break_physics.main:main"
