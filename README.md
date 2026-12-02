@@ -28,6 +28,8 @@
 3. **Launch** `LAWBREAKER_404.exe` inside the extracted folder.
 
 > **Built-In Auto-Updates:** LAWBREAKER // 404 checks for new GitHub Releases on startup and lets you update directly from inside the game while preserving your save data and settings in `%LOCALAPPDATA%\Lawbreaker404`.
+>
+> **Code Signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(pending SignPath Foundation approval; `v1.0.0` binaries are currently unsigned)*. See the [Code Signing Policy](#code-signing-policy) below.
 
 ---
 
@@ -94,6 +96,19 @@ python -m break_physics.main
 .\.venv\Scripts\python.exe -u tests\test_updater.py
 .\.venv\Scripts\python.exe -u tests\test_engine.py
 ```
+
+---
+
+## Code Signing Policy
+
+> **Status:** Pending SignPath Foundation approval (`v1.0.0` Windows binaries are currently unsigned).  
+> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Scope:** Official versioned Windows releases (`LAWBREAKER_404_Windows.zip`, including `LAWBREAKER_404.exe` and its bundled native runtime binaries) built automatically from tagged commits on GitHub Actions. Development snapshots and untagged builds are not signed.
+- **Security & Provenance:** Release builds run on GitHub-hosted Windows runners, and signing keys remain isolated inside SignPath's Hardware Security Module (HSM).
+- **Team Roles:**
+  - **Maintainer / Reviewer / Approver:** `i-aadi-7`
+- **Privacy:** LAWBREAKER // 404 runs locally on your PC and does not collect or transmit personal data. The only network request is a read-only check against GitHub's public Releases API for in-game auto-updates.
 
 ---
 
