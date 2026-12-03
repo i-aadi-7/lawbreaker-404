@@ -37,6 +37,8 @@ class SaveData:
     fullscreen: bool = False
     show_ghost: bool = True
     jump_with_up: bool = False
+    game_speed: float = 1.0
+    extra_air_dash: bool = False
     levels: dict[str, LevelRecord] = field(default_factory=dict)
 
     # Impossible Mode state
@@ -89,6 +91,8 @@ class SaveData:
                 fullscreen=bool(raw.get("fullscreen", False)),
                 show_ghost=bool(raw.get("show_ghost", True)),
                 jump_with_up=bool(raw.get("jump_with_up", False)),
+                game_speed=max(0.6, min(1.0, round(float(raw.get("game_speed", 1.0)), 2))),
+                extra_air_dash=bool(raw.get("extra_air_dash", False)),
                 levels=cls._parse_records(raw.get("levels", {})),
                 impossible_highest=imp_highest,
                 impossible_last_level=imp_last,
@@ -114,6 +118,8 @@ class SaveData:
             "fullscreen": self.fullscreen,
             "show_ghost": self.show_ghost,
             "jump_with_up": self.jump_with_up,
+            "game_speed": round(self.game_speed, 2),
+            "extra_air_dash": self.extra_air_dash,
             "levels": {k: asdict(v) for k, v in self.levels.items()},
             "impossible_highest": self.impossible_highest,
             "impossible_last_level": self.impossible_last_level,

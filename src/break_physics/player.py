@@ -57,7 +57,7 @@ class Player:
     CORNER_NUDGE = 6.0
     LEDGE_STEP_UP = 5.0
 
-    def __init__(self, x: float, y: float, gravity_sign: float = 1.0) -> None:
+    def __init__(self, x: float, y: float, gravity_sign: float = 1.0, max_dashes: int = 1) -> None:
         self.x = x
         self.y = y
         self.vx = 0.0
@@ -75,6 +75,8 @@ class Player:
         self.dash_buffer_timer = 0.0
         self.dash_timer = 0.0
         self.dash_cooldown = 0.0
+        self.max_dashes = max(1, max_dashes)
+        self.dashes_left = self.max_dashes
         self.can_dash = True
         self.dash_dir = (1.0, 0.0)
         self.wall_jump_lock = 0.0
@@ -99,6 +101,7 @@ class Player:
         g_dir = 1.0 if self.gravity_sign >= 0.0 else -1.0
         self.vy = -g_dir * speed
         self.on_ground = False
+        self.dashes_left = self.max_dashes
         self.can_dash = True
         self.scale_x = 0.65
         self.scale_y = 1.48
@@ -145,6 +148,7 @@ class Player:
 
         if self.on_ground:
             self.coyote_timer = self.COYOTE_TIME
+            self.dashes_left = self.max_dashes
             self.can_dash = True
         else:
             self.coyote_timer = max(0.0, self.coyote_timer - dt)
@@ -155,6 +159,7 @@ class Player:
             self.last_wall_dir = near_wall
             self.wall_coyote_timer = self.WALL_COYOTE_TIME
             if self.on_wall != 0:
+                self.dashes_left = self.max_dashes
                 self.can_dash = True
         else:
             self.wall_coyote_timer = max(0.0, self.wall_coyote_timer - dt)
@@ -184,7 +189,8 @@ class Player:
             self.dash_timer = self.DASH_DURATION
             self.dash_cooldown = self.DASH_DURATION + self.DASH_COOLDOWN
             self.dash_buffer_timer = 0.0
-            self.can_dash = False
+            self.dashes_left = max(0, min(self.dashes_left, self.max_dashes) - 1)
+            self.can_dash = self.dashes_left > 0
             self.vx = self.dash_dir[0] * self.DASH_SPEED
             self.vy = self.dash_dir[1] * self.DASH_SPEED
             self.scale_x = 1.38 if abs(self.dash_dir[0]) >= abs(self.dash_dir[1]) else 0.72
@@ -199,6 +205,7 @@ class Player:
             self.on_ground = False
             self.vx = (1.0 if self.dash_dir[0] > 0.0 else -1.0) * self.WAVEDASH_VX
             self.vy = -g_dir * self.JUMP_SPEED * 0.92
+            self.dashes_left = self.max_dashes
             self.can_dash = True
             self.scale_x, self.scale_y = 0.72, 1.35
             self.just_jumped = True

@@ -22,7 +22,14 @@ from break_physics.hud import (
     build_title_menu_items,
     draw_hud,
 )
-from break_physics.levels import ImpossibleOverlay, LevelDef, SpikeDef, build_impossible_overlays, build_levels
+from break_physics.level_runtime import (
+    active_black_holes,
+    build_lights,
+    check_hazards_and_goals,
+    draw_world,
+    step_traps_and_platforms,
+)
+from break_physics.levels import ImpossibleOverlay, LevelDef, build_impossible_overlays, build_levels
 from break_physics.particles import (
     GPUParticleSystem,
     KIND_PERSISTENT_CORPSE,
@@ -183,6 +190,8 @@ class BreakPhysicsGame:
         self.jump_with_up = self.save_data.jump_with_up
         self.shake_scale = self.save_data.shake_scale
         self.fullscreen = self.save_data.fullscreen
+        self.game_speed = self.save_data.game_speed
+        self.extra_air_dash = self.save_data.extra_air_dash
         self._win_shake_accum = 0.0
         self._crush_sync_accum = 0.0
         self._last_horiz_dir = 1
@@ -342,7 +351,12 @@ class BreakPhysicsGame:
         self.mirror_blend = 0.0
         self._vortex_pulse_cd = 0.0
 
-        self.player = Player(lvl.spawn[0], lvl.spawn[1], gravity_sign=lvl.initial_gravity_sign)
+        self.player = Player(
+            lvl.spawn[0],
+            lvl.spawn[1],
+            gravity_sign=lvl.initial_gravity_sign,
+            max_dashes=2 if self.extra_air_dash else 1,
+        )
         self.respawn_timer = 0.0
         self.hitstop_timer = 0.0
         self.tilt_rad = 0.0
@@ -470,234 +484,10 @@ class BreakPhysicsGame:
         )
 
     def _active_black_holes(self, lvl: LevelDef, elapsed: float) -> list[tuple[float, float, float, float]]:
-        holes: list[tuple[float, float, float, float]] = []
-        for bh in lvl.black_holes:
-            if bh.active_after_x >= 0.0 and self.player.x < bh.active_after_x:
-                continue
-            hx = bh.x + math.cos(elapsed * bh.orbit_speed) * bh.orbit_rx
-            hy = bh.y + math.sin(elapsed * bh.orbit_speed * 1.3) * bh.orbit_ry
-            holes.append((hx, hy, bh.strength, bh.radius))
-
-        overlay = self._current_overlay()
-        if overlay is not None and overlay.extra_black_hole is not None:
-            bh = overlay.extra_black_hole
-            if bh.active_after_x < 0.0 or self.player.x >= bh.active_after_x:
-                hx = bh.x + math.cos(elapsed * bh.orbit_speed) * bh.orbit_rx
-                hy = bh.y + math.sin(elapsed * bh.orbit_speed * 1.3) * bh.orbit_ry
-                holes.append((hx, hy, bh.strength, bh.radius))
-
-        if lvl.is_boss and self.boss.active and not self.boss.defeated and self.boss.phase >= 3:
-            bx_h = 640.0 + math.sin(elapsed * 0.9) * 140.0
-            holes.append((bx_h, 175.0, 380_000.0, 22.0))
-        return holes
+        return active_black_holes(self, lvl, elapsed)
 
     def _step_traps_and_platforms(self, dt: float, lvl: LevelDef) -> None:
-        px, py = self.player.center()
-        overlay = self._current_overlay()
-        sync_needed = False
-
-        for p in self.platforms:
-            p.dx = 0.0
-            p.dy = 0.0
-            if p.broken:
-                continue
-
-            if p.kind == "crush_wall":
-                p.dx = p.move_dx * dt
-                p.x += p.dx
-                self._crush_sync_accum += dt
-                if self._crush_sync_accum >= 0.05:
-                    self._crush_sync_accum = 0.0
-                    sync_needed = True
-
-            elif p.kind == "rewind":
-                spd_mult = overlay.rewind_speed_mult if overlay is not None else 1.0
-                p.phase += dt * p.speed * spd_mult
-                t = 0.5 - 0.5 * math.cos(p.phase * math.pi)
-                new_x = p.orig_x + p.move_dx * t
-                new_y = p.orig_y + p.move_dy * t
-                p.dx = new_x - p.x
-                p.dy = new_y - p.y
-                p.x = new_x
-                p.y = new_y
-
-            elif p.kind == "dodge" and not p.triggered:
-                if abs(px - (p.x + p.w * 0.5)) < 145.0 and abs(py - p.y) < 120.0 and not self.player.on_ground:
-                    p.triggered = True
-                    p.timer = 0.14
-                    self.audio.play("warp")
-                    self.particles.spawn_burst(
-                        p.x + p.w * 0.5,
-                        p.y + p.h * 0.5,
-                        count=90,
-                        speed_min=60.0,
-                        speed_max=260.0,
-                        color_a=(0.70, 0.40, 1.0, 1.0),
-                        color_b=(0.30, 0.90, 1.0, 1.0),
-                    )
-            elif p.kind == "dodge" and p.triggered and p.timer > 0.0:
-                step_frac = min(dt, p.timer) / 0.14
-                p.timer = max(0.0, p.timer - dt)
-                p.dx = p.move_dx * step_frac
-                p.dy = p.move_dy * step_frac
-                p.x += p.dx
-                p.y += p.dy
-                if p.timer <= 0.0:
-                    sync_needed = True
-
-            elif p.kind in ("shatter", "melt") and p.triggered:
-                p.timer -= dt
-                if p.timer <= 0.0:
-                    p.broken = True
-                    sync_needed = True
-                    self.audio.play("shatter")
-                    self.shake_mag = max(self.shake_mag, 7.5)
-                    if p.kind == "shatter":
-                        self.physics.fracture_rect(p.x, p.y, p.w, p.h, cols=7, rows=2, color=p.color)
-                        self.particles.spawn_burst(
-                            p.x + p.w * 0.5,
-                            p.y + p.h * 0.5,
-                            count=200,
-                            speed_min=80.0,
-                            speed_max=340.0,
-                            color_a=(0.35, 0.85, 1.0, 1.0),
-                            color_b=(0.90, 0.98, 1.0, 1.0),
-                        )
-                    else:
-                        self.particles.spawn_rect_melt(p.x, p.y, p.w, p.h, count=3500)
-                        self._show_toast("FLOOR MELTED INTO LAVA!", 1.0)
-
-        if lvl.rewind_interval > 0.0:
-            interval = lvl.rewind_interval
-            self.rewind_timer += dt
-            if self.rewind_timer >= interval:
-                self.rewind_timer = 0.0
-                self.glitch_mag = 0.95
-                self.warp_pulse = 1.0
-                self.shake_mag = max(self.shake_mag, 8.0)
-                self.audio.play("warp")
-                self._show_toast("TEMPORAL REWIND!", 0.85)
-                for p in self.platforms:
-                    if p.kind == "rewind":
-                        p.phase = 0.0
-                        p.x = p.orig_x
-                        p.y = p.orig_y
-                        p.dx = 0.0
-                        p.dy = 0.0
-                        if (
-                            self.player.x < p.x + p.w
-                            and self.player.x + Player.WIDTH > p.x
-                            and self.player.y < p.y + p.h
-                            and self.player.y + Player.HEIGHT > p.y
-                        ):
-                            if self.player.gravity_sign >= 0.0:
-                                self.player.y = p.y - Player.HEIGHT
-                            else:
-                                self.player.y = p.y + p.h
-                            self.player.vy = 0.0
-                sync_needed = True
-
-        for i, trap in enumerate(lvl.hud_traps):
-            if not self.hud_triggered[i] and self.player.x >= trap.trigger_x:
-                self.hud_triggered[i] = True
-                self.physics.spawn_hud_block(
-                    trap.cx,
-                    trap.cy,
-                    trap.w,
-                    trap.h,
-                    label=trap.label,
-                    color=trap.color,
-                    vx=trap.vx,
-                    vy=trap.vy,
-                )
-                self.audio.play("slam")
-                self.shake_mag = max(self.shake_mag, 9.0)
-                self._show_toast(f"UI DETACHED: {trap.label}", 1.1)
-
-        if lvl.fake_crash_x > 0.0 and not self.fake_crash_triggered and self.player.x >= lvl.fake_crash_x:
-            self.fake_crash_triggered = True
-            self.fake_crash_timer = 0.72
-            self.glitch_mag = 1.0
-            self.audio.play("slam")
-
-        # Impossible Mode: Fake Checkpoint trap, Shy Exit Portal, Mirror Zone, Corpse Vortex
-        if overlay is not None:
-            if overlay.fake_checkpoint is not None:
-                fx, fy = overlay.fake_checkpoint
-                if not self.fake_cp_triggered:
-                    if abs(px - (fx + 13.0)) < 24.0 and abs(py - (fy + 22.0)) < 32.0:
-                        self.fake_cp_triggered = True
-                        self.fake_cp_timer = 0.42
-                        self.audio.play("win")
-                        self._show_toast("CHECKPOINT SAVED!", 0.9)
-                elif not self.fake_cp_spike_dropped:
-                    self.fake_cp_timer -= dt
-                    if self.fake_cp_timer <= 0.0:
-                        self.fake_cp_spike_dropped = True
-                        self.physics.spawn_boss_projectile(
-                            fx + 13.0,
-                            fy - 160.0,
-                            vx=0.0,
-                            vy=520.0,
-                            w=28.0,
-                            h=28.0,
-                            label="SAVED?",
-                            color=(1.0, 0.18, 0.34, 1.0),
-                            ttl=2.8,
-                        )
-                        self.audio.play("slam")
-                        self._show_toast("SAVED? JK.", 0.9)
-
-            if overlay.shy_goal_target is not None and not self.goal_shy_moved:
-                if not (lvl.is_boss and not self.boss.defeated):
-                    gx, gy, gw, gh = self.active_goal
-                    if math.hypot(px - (gx + gw * 0.5), py - (gy + gh * 0.5)) < 68.0:
-                        self.goal_shy_moved = True
-                        self.particles.spawn_burst(gx + gw * 0.5, gy + gh * 0.5, count=140, speed_min=60.0, speed_max=280.0, color_a=(0.2, 1.0, 0.7, 1.0), color_b=(1.0, 1.0, 1.0, 1.0))
-                        self.active_goal = overlay.shy_goal_target
-                        nx, ny, nw, nh = self.active_goal
-                        self.particles.spawn_burst(nx + nw * 0.5, ny + nh * 0.5, count=140, speed_min=60.0, speed_max=280.0, color_a=(0.2, 1.0, 0.7, 1.0), color_b=(1.0, 1.0, 1.0, 1.0))
-                        self.warp_pulse = 0.85
-                        self.audio.play("warp")
-                        self._show_toast("PORTAL IS SHY!", 1.3)
-
-            if overlay.mirror_zone is not None:
-                mx, my, mw, mh = overlay.mirror_zone
-                in_m = (px >= mx) and (px <= mx + mw) and (py >= my) and (py <= my + mh)
-                if in_m != self.mirror_active:
-                    self.mirror_active = in_m
-                    self.audio.play("warp")
-                    self._show_toast("MIRROR ZONE ACTIVE!" if in_m else "DISPLAY NORMAL", 1.1)
-
-        now_scrambled = False
-        for sz in lvl.scramble_zones:
-            if (px >= sz.x) and (px <= sz.x + sz.w) and (py >= sz.y) and (py <= sz.y + sz.h):
-                now_scrambled = True
-        if now_scrambled != self.scrambled_active:
-            self.scrambled_active = now_scrambled
-            self.glitch_mag = max(self.glitch_mag, 0.55)
-            self.audio.play("warp")
-            self._show_toast("CONTROLS INVERTED (A<->D)!" if now_scrambled else "CONTROLS NORMAL", 0.9)
-
-        new_g_sign = lvl.initial_gravity_sign
-        for gz in lvl.gravity_zones:
-            if (px >= gz.x) and (px <= gz.x + gz.w) and (py >= gz.y) and (py <= gz.y + gz.h):
-                new_g_sign = gz.target_g_sign
-
-        if new_g_sign != self.player.gravity_sign:
-            self.player.gravity_sign = new_g_sign
-            self.physics.set_gravity(0.0, 1100.0 * new_g_sign)
-            self.target_tilt_rad = -0.045 if new_g_sign < 0.0 else 0.0
-            self.warp_pulse = 0.95
-            self.audio.play("warp")
-            self._show_toast("GRAVITY INVERTED!" if new_g_sign < 0.0 else "GRAVITY RESTORED", 1.1)
-
-        for sw in self.physics.seesaws:
-            p_torque = self.particles.sample_weight_torque(sw.pivot_x, sw.pivot_y, sw.half_len())
-            sw.external_torque += p_torque
-
-        if sync_needed:
-            self.physics.sync_static_rects([(p.x, p.y, p.w, p.h) for p in self.platforms if not p.broken])
+        step_traps_and_platforms(self, dt, lvl)
 
     def _check_hazards_and_goals(
         self,
@@ -706,161 +496,7 @@ class BreakPhysicsGame:
         rideables: list[tuple[float, float, float, float, object]],
         prev_on_ground: bool = True,
     ) -> bool:
-        if not self.player.alive:
-            return False
-
-        px, py, pw, ph = self.player.rect()
-        cx, cy = self.player.center()
-        overlay = self._current_overlay()
-
-        # Landing triggers (shatter / melt / 2nd-step trampoline bait)
-        if self.player.landed_platform_idx is not None:
-            active_plats = [p for p in self.platforms if not p.broken]
-            if self.player.landed_platform_idx < len(active_plats):
-                plat = active_plats[self.player.landed_platform_idx]
-                if plat.kind in ("shatter", "melt") and not plat.triggered:
-                    plat.triggered = True
-                    plat.timer = plat.delay
-                elif plat.kind == "trampoline_bait" and not prev_on_ground:
-                    plat.bounce_count += 1
-                    if plat.bounce_count >= 2:
-                        self.player.bounce(920.0)
-                        self.audio.play("warp")
-                        self.shake_mag = max(self.shake_mag, 9.0)
-                        self.particles.spawn_burst(
-                            cx,
-                            py + ph,
-                            count=120,
-                            speed_min=80.0,
-                            speed_max=340.0,
-                            color_a=(1.0, 0.25, 0.85, 1.0),
-                            color_b=(0.35, 0.95, 1.0, 1.0),
-                        )
-                        self._show_toast("TRAMPOLINE ACTIVATED!", 1.1)
-
-        for rx, ry, rw, rh, rp in rideables:
-            if getattr(rp, "lethal_on_fast_fall", False) and rp.vy > 260.0:
-                if (px < rx + rw - 4) and (px + pw > rx + 4) and (py < ry + rh) and (py + 12 > ry + rh - 10):
-                    self._kill_player("CRUSHED BY YOUR OWN UI")
-                    return False
-
-        for rp in self.physics.dynamic_polys:
-            if rp.lethal_projectile:
-                ax, ay, aw, ah = rp.aabb()
-                if (px < ax + aw - 4) and (px + pw > ax + 4) and (py < ay + ah - 4) and (py + ph > ay + 4):
-                    self._kill_player(f"HIT BY {rp.label}")
-                    return False
-
-        if lvl.is_boss:
-            boss_hit = self.boss.check_player_hazard(px, py, pw, ph)
-            if boss_hit is not None:
-                self._kill_player(boss_hit)
-                return False
-
-        if self.particles.is_in_lava(px, py, pw, ph):
-            self._kill_player("MELTED IN GPU LAVA")
-            return False
-
-        crush_walls = [p for p in self.platforms if p.kind == "crush_wall"]
-        if len(crush_walls) == 2 and crush_walls[0].x + crush_walls[0].w + 26.0 >= crush_walls[1].x:
-            self._kill_player("CRUSHED BY THE WINDOW")
-            return False
-
-        all_spikes = list(lvl.spikes) + (list(overlay.phantom_spikes) if overlay is not None else [])
-        for sp in all_spikes:
-            sx, sy, sw, sh = sp.x + 4.0, sp.y + 4.0, max(4.0, sp.w - 8.0), max(4.0, sp.h - 6.0)
-            if (px < sx + sw) and (px + pw > sx) and (py < sy + sh) and (py + ph > sy):
-                self._kill_player("PHANTOM SPIKED!" if (overlay and sp in overlay.phantom_spikes) else "IMPALED")
-                return False
-
-        for hx, hy, _, hr in holes:
-            if math.hypot(cx - hx, cy - hy) < hr * 0.80:
-                self._kill_player("SPAGHETTIFIED")
-                return False
-
-        if py > HEIGHT + 40.0 or py < -80.0:
-            self._kill_player("LOST IN THE VOID")
-            return False
-
-        if lvl.mimic_goal is not None and not self.mimic_triggered:
-            gx, gy, gw, gh = lvl.mimic_goal
-            if (px < gx + gw) and (px + pw > gx) and (py < gy + gh) and (py + ph > gy):
-                self.mimic_triggered = True
-                self.physics.spawn_confetti_blast(gx + gw * 0.5, gy + gh * 0.5, count=36)
-                self.player.vx = -520.0
-                self.player.vy = -320.0 * self.player.gravity_sign
-                self.shake_mag = 14.0
-                self.glitch_mag = 0.85
-                self.audio.play("shatter")
-                self._show_toast("MIMIC FLAG! NICE TRY!", 1.8)
-                return False
-
-        if not (lvl.is_boss and not self.boss.defeated):
-            gx, gy, gw, gh = self.active_goal
-            if (px < gx + gw) and (px + pw > gx) and (py < gy + gh) and (py + ph > gy):
-                self.audio.play("win")
-                self.particles.spawn_burst(
-                    gx + gw * 0.5,
-                    gy + gh * 0.5,
-                    count=700,
-                    speed_min=100.0,
-                    speed_max=560.0,
-                    color_a=(0.15, 1.0, 0.65, 1.0),
-                    color_b=(0.35, 0.85, 1.0, 1.0),
-                    life_range=(0.7, 1.6),
-                    kind=KIND_SPARK,
-                )
-                if self.sandbox_mode:
-                    if self.level_idx + 1 >= len(self.levels):
-                        self.mode = "victory"
-                        self._restore_window_pos()
-                        self._show_toast("SANDBOX RUN COMPLETE! (Campaign untouched)", 4.0)
-                    else:
-                        self._load_level(self.level_idx + 1, clear_corpses=True)
-                        self._show_toast(
-                            f"SANDBOX CLEAR -> {self.levels[self.level_idx].name} (Campaign untouched)",
-                            2.0,
-                        )
-                    return True
-
-                rank = self._compute_rank(lvl)
-                clear_t = self.level_time
-                clear_d = self.level_deaths
-                self.save_data.record_clear(
-                    self.level_idx,
-                    clear_t,
-                    clear_d,
-                    len(self.levels),
-                    self.total_time,
-                    impossible=self.impossible_mode,
-                )
-                if self.level_idx + 1 >= len(self.levels):
-                    self.mode = "victory"
-                    self._restore_window_pos()
-                    tag = "IMPOSSIBLE CLEARED!!" if self.impossible_mode else "SYSTEM ESCAPED!"
-                    self._show_toast(f"RANK {rank} // {tag}", 5.0)
-                else:
-                    self._load_level(self.level_idx + 1, clear_corpses=True)
-                    self._show_toast(
-                        f"RANK {rank} ({clear_t:.1f}s | {clear_d}D) -> {self.levels[self.level_idx].name}",
-                        2.3,
-                    )
-                return True
-        return False
-
-    def _push_spike_triangles(self, sp: SpikeDef, color: tuple[float, float, float, float]) -> None:
-        r = self.renderer
-        step = 16.0
-        count = max(1, int(sp.w / step))
-        sw = sp.w / count
-        for i in range(count):
-            x0 = sp.x + i * sw
-            x1 = x0 + sw
-            xm = (x0 + x1) * 0.5
-            if sp.orientation == "up":
-                r.push_triangle((x0, sp.y + sp.h), (xm, sp.y), (x1, sp.y + sp.h), color)
-            else:
-                r.push_triangle((x0, sp.y), (x1, sp.y), (xm, sp.y + sp.h), color)
+        return check_hazards_and_goals(self, lvl, holes, rideables, HEIGHT, prev_on_ground=prev_on_ground)
 
     def _record_ghost_tick(self, lvl: LevelDef) -> None:
         if not self.player.alive:
@@ -881,216 +517,16 @@ class BreakPhysicsGame:
         lvl: LevelDef,
         elapsed: float,
         holes: list[tuple[float, float, float, float]],
-        rideables: list[tuple[float, float, float, float, object]],
+        rideables: list[tuple[float, float, float, float, object]] | None = None,
     ) -> None:
-        r = self.renderer
-        r.begin_batch()
-        overlay = self._current_overlay()
-        pcx, pcy = self.player.center()
-
-        for gz in lvl.gravity_zones:
-            pulse = 0.08 + 0.04 * math.sin(elapsed * 5.0)
-            r.push_rect(gz.x, gz.y, gz.w, gz.h, (0.05, 0.72, 0.95, pulse))
-            r.push_rect(gz.x, gz.y, 4.0, gz.h, (0.20, 0.90, 1.0, 0.55))
-
-        for sz in lvl.scramble_zones:
-            pulse = 0.09 + 0.04 * math.sin(elapsed * 8.0)
-            r.push_rect(sz.x, sz.y, sz.w, sz.h, (0.95, 0.15, 0.78, pulse))
-            r.push_rect(sz.x, sz.y, 4.0, sz.h, (1.0, 0.25, 0.85, 0.6))
-            r.push_rect(sz.x + sz.w - 4.0, sz.y, 4.0, sz.h, (1.0, 0.25, 0.85, 0.6))
-
-        if overlay is not None and overlay.mirror_zone is not None:
-            mx, my, mw, mh = overlay.mirror_zone
-            r.push_rect(mx, my, 4.0, mh, (1.0, 0.75, 0.15, 0.65))
-            r.push_rect(mx, my, mw, mh, (1.0, 0.65, 0.15, 0.05))
-
-        for cx, cy, cw, ch in self.particles.corpse_rects:
-            r.push_rect(cx, cy, cw, ch, (0.78, 0.16, 0.30, 0.75))
-            r.push_rect(cx, cy, cw, 2.0, (1.0, 0.55, 0.65, 0.9))
-
-        for p in self.platforms:
-            if p.broken:
-                continue
-            col = p.color
-            ox, oy = 0.0, 0.0
-            if p.triggered and p.kind in ("shatter", "melt"):
-                ox = self._rng.uniform(-2.5, 2.5)
-                oy = self._rng.uniform(-2.5, 2.5)
-                col = (1.0, 0.32, 0.05, 1.0) if p.kind == "melt" else (0.95, 0.98, 1.0, 1.0)
-            elif p.kind == "trampoline_bait" and p.bounce_count >= 2:
-                col = (0.95, 0.25, 0.82, 1.0)
-            r.push_rect(p.x + ox, p.y + oy, p.w, p.h, col)
-            r.push_rect(
-                p.x + ox,
-                p.y + oy,
-                p.w,
-                3.0,
-                (min(1.0, col[0] + 0.25), min(1.0, col[1] + 0.25), min(1.0, col[2] + 0.25), 0.9),
-            )
-
-        for sw in self.physics.seesaws:
-            r.push_triangle(
-                (sw.pivot_x - 16.0, sw.pivot_y + 24.0),
-                (sw.pivot_x, sw.pivot_y),
-                (sw.pivot_x + 16.0, sw.pivot_y + 24.0),
-                (0.75, 0.85, 0.95, 0.95),
-            )
-
-        # Normal spikes
-        for sp in lvl.spikes:
-            self._push_spike_triangles(sp, (1.0, 0.18, 0.34, 1.0))
-
-        # Impossible Mode: Telegraphed Spectral Phantom Spikes
-        if overlay is not None:
-            shimmer = 0.22 + 0.08 * math.sin(elapsed * 7.5)
-            for sp in overlay.phantom_spikes:
-                sx_c = sp.x + sp.w * 0.5
-                sy_c = sp.y + sp.h * 0.5
-                dist = math.hypot(pcx - sx_c, pcy - sy_c)
-                near_alpha = max(0.0, min(1.0, (260.0 - dist) / 110.0))
-                alpha = max(shimmer, near_alpha)
-                base_y = sp.y + sp.h - 3.0 if sp.orientation == "up" else sp.y
-                r.push_rect(sp.x, base_y, sp.w, 3.0, (1.0, 0.35, 1.0, max(0.45, alpha)))
-                self._push_spike_triangles(sp, (0.95, 0.25, 0.95, alpha))
-
-            # Fake checkpoint flag
-            if overlay.fake_checkpoint is not None:
-                fx, fy = overlay.fake_checkpoint
-                r.push_rect(fx + 3.0, fy, 4.0, 46.0, (0.85, 0.90, 0.95, 1.0))
-                cp_col = (1.0, 0.20, 0.35, 1.0) if self.fake_cp_triggered else (0.18, 0.96, 0.52, 1.0)
-                r.push_triangle((fx + 7.0, fy), (fx + 30.0, fy + 10.0), (fx + 7.0, fy + 22.0), cp_col)
-
-            # Corpse-spitting vortex indicator
-            if overlay.corpse_vortex_pit is not None:
-                vx, vy = overlay.corpse_vortex_pit
-                r.push_circle(vx, vy, 20.0 + 4.0 * math.sin(elapsed * 10.0), (1.0, 0.22, 0.45, 0.32), segments=20)
-
-        if lvl.rewind_interval > 0.0:
-            rem = lvl.rewind_interval - self.rewind_timer
-            if rem < 0.75:
-                alpha = (0.75 - rem) / 0.75 * 0.35
-                r.push_circle(pcx, pcy, 45.0 + rem * 90.0, (0.72, 0.28, 1.0, alpha), segments=28)
-
-        if lvl.mimic_goal is not None and not self.mimic_triggered:
-            gx, gy, gw, gh = lvl.mimic_goal
-            bob = math.sin(elapsed * 5.0) * 3.0
-            r.push_rect(gx + 4.0, gy, 5.0, gh, (0.85, 0.85, 0.90, 1.0))
-            r.push_triangle((gx + 9.0, gy + bob), (gx + gw, gy + 14.0 + bob), (gx + 9.0, gy + 28.0 + bob), (1.0, 0.84, 0.15, 1.0))
-
-        gx, gy, gw, gh = self.active_goal
-        portal_unlocked = not (lvl.is_boss and not self.boss.defeated)
-        if portal_unlocked:
-            glow = 0.75 + 0.25 * math.sin(elapsed * 6.0)
-            r.push_rect(gx - 4.0, gy - 4.0, gw + 8.0, gh + 8.0, (0.10, 0.95, 0.65, 0.25 * glow))
-            r.push_rect(gx, gy, gw, gh, (0.12, 0.95, 0.70, 0.88))
-            r.push_rect(gx + 7.0, gy + 7.0, gw - 14.0, gh - 14.0, (0.85, 1.0, 0.95, 0.95))
-        else:
-            r.push_rect(gx, gy, gw, gh, (0.35, 0.25, 0.35, 0.45))
-
-        for hx, hy, _, hr in holes:
-            r.push_circle(hx, hy, hr * 1.45, (0.55, 0.20, 1.0, 0.24), segments=32)
-            r.push_circle(hx, hy, hr * 0.85, (0.02, 0.0, 0.05, 1.0), segments=28)
-
-        if lvl.is_boss and self.boss.active and not self.boss.defeated:
-            if self.boss.laser_state in ("charge", "fire"):
-                x0, y0, x1, y1 = self.boss.laser_segment()
-                ang = self.boss.laser_angle
-                nx = -math.sin(ang)
-                ny = math.cos(ang)
-                if self.boss.laser_state == "charge":
-                    hw = 2.0 + 1.5 * math.sin(elapsed * 26.0)
-                    p0, p1 = (x0 + nx * hw, y0 + ny * hw), (x1 + nx * hw, y1 + ny * hw)
-                    p2, p3 = (x1 - nx * hw, y1 - ny * hw), (x0 - nx * hw, y0 - ny * hw)
-                    r.push_triangle(p0, p1, p2, (1.0, 0.78, 0.14, 0.78))
-                    r.push_triangle(p0, p2, p3, (1.0, 0.78, 0.14, 0.78))
-                    r.push_circle(self.boss.x, self.boss.y, 48.0, (1.0, 0.78, 0.14, 0.35), segments=24)
-                else:
-                    for hw, col in ((15.0, (1.0, 0.12, 0.32, 0.88)), (5.5, (1.0, 0.96, 0.98, 1.0))):
-                        p0, p1 = (x0 + nx * hw, y0 + ny * hw), (x1 + nx * hw, y1 + ny * hw)
-                        p2, p3 = (x1 - nx * hw, y1 - ny * hw), (x0 - nx * hw, y0 - ny * hw)
-                        r.push_triangle(p0, p1, p2, col)
-                        r.push_triangle(p0, p2, p3, col)
-
-            bcol = (1.0, 0.95, 0.95, 1.0) if self.boss.hit_flash > 0.0 else (0.98, 0.18, 0.42, 0.95)
-            r.push_circle(self.boss.x, self.boss.y, 44.0, (0.65, 0.18, 1.0, 0.28), segments=28)
-            r.push_circle(self.boss.x, self.boss.y, 32.0, bcol, segments=24)
-            r.push_circle(self.boss.x, self.boss.y, 14.0, (0.05, 0.02, 0.08, 1.0), segments=18)
-
-            for node in self.boss.nodes:
-                if not node.alive:
-                    continue
-                pulse = 1.0 + 0.15 * math.sin(elapsed * 7.0 + node.phase)
-                r.push_circle(node.x, node.y, node.radius * 1.35 * pulse, (0.15, 1.0, 0.70, 0.28), segments=24)
-                r.push_circle(node.x, node.y, node.radius * pulse, (0.20, 1.0, 0.75, 0.95), segments=22)
-
-            if self.boss.club_active:
-                v0, v1, v2, v3 = self.boss.club_quad()
-                r.push_triangle(v0, v1, v2, (1.0, 0.20, 0.35, 0.96))
-                r.push_triangle(v0, v2, v3, (1.0, 0.20, 0.35, 0.96))
-
-        poly_verts = self.physics.export_triangle_vertices()
-        if poly_verts.shape[0] > 0:
-            r.push_raw_triangles(poly_verts)
-
-        # Death Heatmap Overlay (H toggle or Impossible Victory)
-        if (self.show_heatmap or (self.mode == "victory" and self.impossible_mode)):
-            pts = self.save_data.death_heatmap.get(str(self.level_idx), [])
-            for dx_p, dy_p in pts:
-                r.push_rect(dx_p - 5.0, dy_p - 1.5, 10.0, 3.0, (1.0, 0.15, 0.25, 0.75))
-                r.push_rect(dx_p - 1.5, dy_p - 5.0, 3.0, 10.0, (1.0, 0.15, 0.25, 0.75))
-
-        if self.show_ghost and self.mode == "playing" and self.prev_ghost:
-            gidx = min(self.ghost_sim_tick // 4, len(self.prev_ghost) - 1)
-            gx_p, gy_p = self.prev_ghost[gidx]
-            r.push_rect(gx_p, gy_p, Player.WIDTH, Player.HEIGHT, (0.55, 0.75, 1.0, 0.26))
-
-        if self.mode == "playing" and self.player.alive:
-            for tx, ty, ta in self.player.trail:
-                r.push_rect(tx, ty, Player.WIDTH, Player.HEIGHT, (0.20, 0.92, 1.0, ta * 0.45))
-
-            pw = Player.WIDTH * self.player.scale_x
-            ph = Player.HEIGHT * self.player.scale_y
-            px = self.player.x + (Player.WIDTH - pw) * 0.5
-            py = self.player.y + (Player.HEIGHT - ph) * (1.0 if self.player.gravity_sign >= 0.0 else 0.0)
-            if self.player.can_dash:
-                # Tint hotter red as Rage Meter rises
-                rl = self.rage_level if self.impossible_mode else 0.0
-                p_col = (0.25 + 0.75 * rl, 0.95 - 0.65 * rl, 1.0 - 0.80 * rl, 1.0)
-            else:
-                p_col = (0.98, 0.36, 0.56, 1.0)
-            r.push_rect(px, py, pw, ph, p_col)
-
-            eye_y = py + (6.0 if self.player.gravity_sign >= 0.0 else ph - 11.0)
-            eye_off = 5.0 if self.player.facing > 0 else -5.0
-            ecx = px + pw * 0.5 + eye_off * 0.5
-            r.push_rect(ecx - 5.0, eye_y, 4.0, 5.0, (0.04, 0.06, 0.10, 1.0))
-            r.push_rect(ecx + 2.0, eye_y, 4.0, 5.0, (0.04, 0.06, 0.10, 1.0))
+        draw_world(self, lvl, elapsed, holes)
 
     def _build_lights(
         self,
         lvl: LevelDef,
         holes: list[tuple[float, float, float, float]],
     ) -> list[tuple[float, float, float, float, float, float, float]]:
-        lights: list[tuple[float, float, float, float, float, float, float]] = []
-        if self.mode == "playing" and self.player.alive:
-            cx, cy = self.player.center()
-            if self.player.dash_timer > 0.0:
-                lights.append((cx, cy, 420.0, 1.35, 0.30, 0.95, 1.0))
-            else:
-                lights.append((cx, cy, 340.0, 0.95, 0.35, 0.85, 1.0))
-        else:
-            lights.append((WIDTH * 0.5, HEIGHT * 0.45, 560.0, 0.95, 0.35, 0.78, 1.0))
-
-        gx, gy, gw, gh = self.active_goal
-        lights.append((gx + gw * 0.5, gy + gh * 0.5, 360.0, 1.05, 0.15, 1.0, 0.65))
-
-        for hx, hy, _, _ in holes[:2]:
-            lights.append((hx, hy, 350.0, 0.95, 0.65, 0.25, 1.0))
-
-        if lvl.is_boss and self.boss.active and not self.boss.defeated:
-            lights.append((self.boss.x, self.boss.y, 420.0, 1.15, 1.0, 0.25, 0.48))
-
-        return lights[:6]
+        return build_lights(self, lvl, holes, WIDTH, HEIGHT)
 
     def _get_label_surface(self, font: pygame.font.Font, label: str) -> pygame.Surface:
         key = (id(font), label)
@@ -1210,6 +646,21 @@ class BreakPhysicsGame:
         elif key == "fullscreen":
             self._apply_fullscreen(not self.fullscreen)
             self.save_data.fullscreen = self.fullscreen
+        elif key == "game_speed":
+            steps = [1.0, 0.9, 0.8, 0.7, 0.6]
+            cur_i = min(range(len(steps)), key=lambda i: abs(steps[i] - self.game_speed))
+            self.game_speed = steps[(cur_i + delta) % len(steps)]
+            self.save_data.game_speed = self.game_speed
+        elif key == "extra_dash":
+            self.extra_air_dash = not self.extra_air_dash
+            self.save_data.extra_air_dash = self.extra_air_dash
+            self.player.max_dashes = 2 if self.extra_air_dash else 1
+            if self.player.on_ground or self.player.on_wall != 0:
+                self.player.dashes_left = self.player.max_dashes
+                self.player.can_dash = True
+            else:
+                self.player.dashes_left = min(self.player.dashes_left, self.player.max_dashes)
+                self.player.can_dash = self.player.dashes_left > 0
         elif key == "back":
             self.mode = self._settings_return_mode
         self.save_data.save()
@@ -1507,7 +958,7 @@ class BreakPhysicsGame:
             elif is_paused_overlay:
                 dt_eff = 0.0
             else:
-                dt_eff = raw_dt
+                dt_eff = raw_dt * (self.game_speed if self.mode == "playing" else 1.0)
 
             elapsed += dt_eff
             self.toast_timer = max(0.0, self.toast_timer - raw_dt)

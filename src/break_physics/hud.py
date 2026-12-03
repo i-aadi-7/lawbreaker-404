@@ -55,6 +55,8 @@ def build_settings_items(game: BreakPhysicsGame) -> list[tuple[str, str]]:
         ("ghost", f"GHOST REPLAY: {'ON' if game.show_ghost else 'OFF'}"),
         ("jump_up", f"W/UP KEY JUMPS: {'ON (CLASSIC)' if game.jump_with_up else 'OFF (PRO AIM)'}"),
         ("fullscreen", f"FULLSCREEN (F11): {'ON' if game.fullscreen else 'OFF'}"),
+        ("game_speed", f"ASSIST GAME SPEED: {int(round(game.game_speed * 100))}%"),
+        ("extra_dash", f"ASSIST EXTRA DASH: {'ON (2X)' if game.extra_air_dash else 'OFF'}"),
         ("back", "BACK TO MENU"),
     ]
 
@@ -216,7 +218,7 @@ def _draw_settings_hud(game: BreakPhysicsGame, surf: pygame.Surface, width: int,
         prefix = "> " if sel else "  "
         txt = game.font_banner.render(prefix + label, True, col)
         x = int(width * 0.5 - txt.get_width() * 0.5)
-        y = 165 + i * 58
+        y = 140 + i * 54
         surf.blit(txt, (x, y))
         game._menu_hitboxes.append((pygame.Rect(x - 16, y - 4, txt.get_width() + 32, txt.get_height() + 8), i))
     if game.toast_timer > 0.0 and game.toast_text:
@@ -234,6 +236,8 @@ def _draw_playing_hud(
     height: int,
 ) -> None:
     tag = " [SANDBOX]" if game.sandbox_mode else (" [IMPOSSIBLE]" if game.impossible_mode else "")
+    if game.game_speed < 0.999 or game.extra_air_dash:
+        tag += " [ASSIST]"
     t1 = game.font_title.render(lvl.name + tag, True, (255, 130, 165) if game.impossible_mode else (240, 246, 255))
     t2 = game.font_sub.render(lvl.subtitle, True, (155, 175, 210))
     surf.blit(t1, (32, 26))
