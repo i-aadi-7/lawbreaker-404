@@ -147,7 +147,7 @@ def test_save_settings_sandbox_and_ranks() -> None:
         for trap in lv.hud_traps:
             assert ".exe" not in trap.label.lower() and "_" not in trap.label
     assert levels[2].hud_traps[0].label == "DEATHS"
-    assert levels[4].hud_traps[0].label == "SYSTEM PANIC"
+    assert levels[4].hud_traps[0].label == "WARNING"
 
     with tempfile.TemporaryDirectory() as tmp:
         sp = Path(tmp) / "save_stats.json"
