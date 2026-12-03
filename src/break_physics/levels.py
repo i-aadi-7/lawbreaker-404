@@ -193,7 +193,7 @@ def build_levels() -> list[LevelDef]:
         ],
         spikes=[SpikeDef(280.0, 626.0, 474.0, 24.0, "up")],
         hud_traps=[
-            HudTrapDef(175.0, 395.0, 85.0, 165.0, 52.0, "HUD_DEATHS", (0.98, 0.24, 0.44, 1.0), vy=140.0),
+            HudTrapDef(175.0, 395.0, 85.0, 165.0, 52.0, "DEATHS", (0.98, 0.24, 0.44, 1.0), vy=140.0),
             HudTrapDef(235.0, 615.0, 85.0, 175.0, 52.0, "WARNING!", (1.0, 0.68, 0.14, 1.0), vy=170.0),
         ],
     )
@@ -246,7 +246,7 @@ def build_levels() -> list[LevelDef]:
             SpikeDef(650.0, 672.0, 606.0, 24.0, "up"),
             SpikeDef(940.0, 76.0, 80.0, 22.0, "down"),
         ],
-        hud_traps=[HudTrapDef(235.0, 520.0, 80.0, 190.0, 52.0, "SYS_PANIC", (0.98, 0.24, 0.44, 1.0), vy=175.0)],
+        hud_traps=[HudTrapDef(235.0, 520.0, 80.0, 190.0, 52.0, "SYSTEM PANIC", (0.98, 0.24, 0.44, 1.0), vy=175.0)],
         black_holes=[BlackHoleDef(810.0, 320.0, 900_000.0, 28.0, orbit_rx=70.0, orbit_ry=55.0, orbit_speed=1.35, active_after_x=520.0)],
         gravity_zones=[GravityZoneDef(845.0, 0.0, 435.0, 720.0, target_g_sign=-1.0)],
     )
