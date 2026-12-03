@@ -397,7 +397,7 @@ def build_impossible_overlays() -> dict[int, ImpossibleOverlay]:
             phantom_spikes=[SpikeDef(1010.0, 444.0, 32.0, 22.0, "up")],
             shy_goal_target=(1090.0, 290.0, 42.0, 56.0),
             lying_hints=[(290.0, 520.0, "SAFE BRIDGE ->"), (1090.0, 380.0, "FREE WIN!")],
-            trampoline_platform_indices=[3],  # Start pad bounces on 2nd step!
+            trampoline_platform_indices=[7],  # Goal ledge bounces on 2nd step toward the shy portal!
         ),
         1: ImpossibleOverlay(
             phantom_spikes=[

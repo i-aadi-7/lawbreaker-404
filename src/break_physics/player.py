@@ -286,17 +286,26 @@ class Player:
                     self.just_jumped = True
 
         # Move X & Resolve (with 5px Ledge Step-Up Forgiveness)
+        was_on_ground = self.on_ground
+        stepped_up_idx: int | None = None
         self.x += self.vx * dt
         self.on_wall = 0
-        for rx, ry, rw, rh in solid_rects:
+        for idx, (rx, ry, rw, rh) in enumerate(solid_rects):
             if self._overlaps(self.x, self.y, self.WIDTH, self.HEIGHT, rx, ry, rw, rh):
-                # Step-up onto ledge top if clipping bottom <= LEDGE_STEP_UP (normal gravity)
+                # Step-up onto ledge surface if clipping <= LEDGE_STEP_UP (normal or inverted gravity)
                 if g_dir > 0.0 and (self.y + self.HEIGHT) - ry <= self.LEDGE_STEP_UP and self.vy >= -40.0:
                     cand_y = ry - self.HEIGHT
                     if self._free_at(self.x, cand_y, solid_rects):
                         self.y = cand_y
                         self.vy = 0.0
-                        self.on_ground = True
+                        stepped_up_idx = idx
+                        continue
+                elif g_dir < 0.0 and (ry + rh) - self.y <= self.LEDGE_STEP_UP and self.vy <= 40.0:
+                    cand_y = ry + rh
+                    if self._free_at(self.x, cand_y, solid_rects):
+                        self.y = cand_y
+                        self.vy = 0.0
+                        stepped_up_idx = idx
                         continue
 
                 if self.vx > 0.0:
@@ -316,7 +325,6 @@ class Player:
                         self.on_wall = -1
 
         # Move Y & Resolve (with 6px Upward Corner Correction)
-        was_on_ground = self.on_ground
         self.y += self.vy * dt
         self.on_ground = False
 
@@ -352,18 +360,34 @@ class Player:
                             self.x += platform_deltas[idx][0]
                             self.y += platform_deltas[idx][1]
 
-        # Seesaw surface collision (normal gravity)
-        if seesaws and g_dir > 0.0:
+        # Seesaw surface collision (normal and inverted gravity)
+        if seesaws:
             pcx = self.x + self.WIDTH * 0.5
-            feet = self.y + self.HEIGHT
-            for sw in seesaws:
-                if sw.contains_x(pcx):
-                    surf_y = sw.surface_y_at(pcx)
-                    if feet >= surf_y - 2.0 and feet <= surf_y + 18.0 and self.vy >= -20.0:
-                        self.y = surf_y - self.HEIGHT
-                        self.vy = 0.0
-                        self.on_ground = True
-                        sw.add_torque(pcx, 4200.0)
+            if g_dir > 0.0:
+                feet = self.y + self.HEIGHT
+                for sw in seesaws:
+                    if sw.contains_x(pcx):
+                        surf_y = sw.surface_y_at(pcx)
+                        if feet >= surf_y - 2.0 and feet <= surf_y + 18.0 and self.vy >= -20.0:
+                            self.y = surf_y - self.HEIGHT
+                            self.vy = 0.0
+                            self.on_ground = True
+                            sw.add_torque(pcx, 4200.0)
+            else:
+                feet = self.y
+                for sw in seesaws:
+                    if sw.contains_x(pcx):
+                        bot_y = sw.bottom_y_at(pcx)
+                        if feet <= bot_y + 2.0 and feet >= bot_y - 18.0 and self.vy <= 20.0:
+                            self.y = bot_y
+                            self.vy = 0.0
+                            self.on_ground = True
+                            sw.add_torque(pcx, -4200.0)
+
+        if stepped_up_idx is not None:
+            self.on_ground = True
+            if self.landed_platform_idx is None:
+                self.landed_platform_idx = stepped_up_idx
 
         if not was_on_ground and self.on_ground:
             self.scale_x, self.scale_y = 1.28, 0.74

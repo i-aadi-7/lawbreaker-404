@@ -44,7 +44,6 @@ class SaveData:
     impossible_last_level: int = 0
     impossible_deaths: int = 0
     impossible_time: float = 0.0
-    fake_easy_mode: bool = False
     impossible_levels: dict[str, LevelRecord] = field(default_factory=dict)
     death_heatmap: dict[str, list[list[float]]] = field(default_factory=dict)
 
@@ -95,7 +94,6 @@ class SaveData:
                 impossible_last_level=imp_last,
                 impossible_deaths=max(0, int(raw.get("impossible_deaths", 0))),
                 impossible_time=max(0.0, float(raw.get("impossible_time", 0.0))),
-                fake_easy_mode=bool(raw.get("fake_easy_mode", False)),
                 impossible_levels=cls._parse_records(raw.get("impossible_levels", {})),
                 death_heatmap=heatmap,
                 save_path=path,
@@ -121,7 +119,6 @@ class SaveData:
             "impossible_last_level": self.impossible_last_level,
             "impossible_deaths": self.impossible_deaths,
             "impossible_time": round(self.impossible_time, 3),
-            "fake_easy_mode": self.fake_easy_mode,
             "impossible_levels": {k: asdict(v) for k, v in self.impossible_levels.items()},
             "death_heatmap": self.death_heatmap,
         }

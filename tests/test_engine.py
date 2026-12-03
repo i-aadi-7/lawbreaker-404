@@ -108,6 +108,19 @@ def test_stage6_reachability_and_inverted_gravity() -> None:
     p5.step(SIM_DT, PlayerInput(move_x=1.0, jump_pressed=True, jump_held=True), floor, [(0.0, 0.0)], [])
     assert p5.just_jumped and p5.vx >= 480.0 and p5.can_dash, "Expected wavedash overspeed + dash refresh"
 
+    # 5. Inverted-gravity ledge step-up & seesaw surface test
+    p6 = Player(195.0, 296.0, gravity_sign=-1.0)  # ceiling platform ends at y=300 (4px clip!)
+    inv_ledge = [(210.0, 260.0, 120.0, 40.0)]
+    p6.step(SIM_DT, PlayerInput(move_x=1.0), inv_ledge, [(0.0, 0.0)], [])
+    assert p6.on_ground and abs(p6.y - 300.0) < 1e-3, f"Expected inverted step-up to y=300, got y={p6.y}"
+
+    from break_physics.physics_traps import Seesaw
+    sw_inv = Seesaw(pivot_x=400.0, pivot_y=200.0, length=200.0)
+    p7 = Player(440.0, sw_inv.bottom_y_at(451.0) - 2.0, gravity_sign=-1.0)
+    p7.vy = -50.0
+    p7.step(SIM_DT, PlayerInput(), [], [], [], seesaws=[sw_inv])
+    assert p7.on_ground and p7.vy == 0.0 and sw_inv.external_torque < 0.0, "Expected inverted seesaw support + negative torque"
+
     print("[PASS] Stage 6 gap, corner nudge, dash buffer, wall coyote, wavedash & inverted gravity verified")
 
 
@@ -173,8 +186,7 @@ def test_save_settings_sandbox_and_ranks() -> None:
             assert game._compute_rank(lvl1) == "S"
             print(f"[PASS] Save, Settings, Sandbox isolation, and Rank cards verified")
         finally:
-            game._restore_window_pos()
-            pygame.quit()
+            game.close()
 
 
 def test_stage10_projectile_ttl_and_all_10_levels() -> None:
@@ -317,15 +329,15 @@ def test_stage10_projectile_ttl_and_all_10_levels() -> None:
             game.mode = "playing"
             game._load_level(0, clear_corpses=True)  # Stage 1 Impossible
             lvl1 = game.levels[0]
-            # 2nd-step Trampoline Bait verification on start pad
-            start_pad = game.platforms[3]
-            assert start_pad.kind == "trampoline_bait"
+            # 2nd-step Trampoline Bait verification on goal ledge
+            goal_pad = game.platforms[7]
+            assert goal_pad.kind == "trampoline_bait"
             game.player.on_ground = False
-            game.player.landed_platform_idx = 3
+            game.player.landed_platform_idx = 7
             game._check_hazards_and_goals(lvl1, [], [], prev_on_ground=False)
-            assert start_pad.bounce_count == 1 and game.player.vy == 0.0
+            assert goal_pad.bounce_count == 1 and game.player.vy == 0.0
             game._check_hazards_and_goals(lvl1, [], [], prev_on_ground=False)
-            assert start_pad.bounce_count == 2 and game.player.vy < -800.0
+            assert goal_pad.bounce_count == 2 and game.player.vy < -800.0
 
             # Shy Exit Portal verification
             game.player.x = lvl1.goal[0]
@@ -373,8 +385,7 @@ def test_stage10_projectile_ttl_and_all_10_levels() -> None:
             assert game.save_data.highest_unlocked == before_campaign_highest, "Impossible mode must not alter Normal Campaign unlocks"
             print("[PASS] Impossible Mode (Trampoline, Shy Portal, Fake CP, Mirror/Crack shaders, Heatmap, Rage) verified")
         finally:
-            game._restore_window_pos()
-            pygame.quit()
+            game.close()
 
 
 if __name__ == "__main__":

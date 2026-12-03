@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ctypes
-from ctypes import wintypes
 import math
 from pathlib import Path
 import random
@@ -17,7 +16,13 @@ import pygame
 from break_physics import __version__, resource_path
 from break_physics.audio import SoundBank
 from break_physics.boss import CompilerBoss
-from break_physics.levels import ImpossibleOverlay, LevelDef, build_impossible_overlays, build_levels
+from break_physics.hud import (
+    build_pause_menu_items,
+    build_settings_items,
+    build_title_menu_items,
+    draw_hud,
+)
+from break_physics.levels import ImpossibleOverlay, LevelDef, SpikeDef, build_impossible_overlays, build_levels
 from break_physics.particles import (
     GPUParticleSystem,
     KIND_PERSISTENT_CORPSE,
@@ -26,9 +31,10 @@ from break_physics.particles import (
 )
 from break_physics.physics_traps import PhysicsWorld
 from break_physics.player import Player, PlayerInput
-from break_physics.renderer import GLRenderer
+from break_physics.renderer import GLRenderer, compute_letterbox_viewport
 from break_physics.save_data import SaveData
 from break_physics.updater import UpdateManager
+from break_physics.win32_guard import WindowsStickyKeysGuard
 
 
 WIDTH = 1280
@@ -68,54 +74,6 @@ class RuntimePlatform:
     bounce_count: int = 0
 
 
-class _WindowsStickyKeysGuard:
-    """Suppresses Windows Sticky Keys 5x-Shift popup while focused, restoring exact OS state on unfocus/exit."""
-
-    SPI_GETSTICKYKEYS = 0x003A
-    SPI_SETSTICKYKEYS = 0x003B
-    SKF_STICKYKEYSON = 0x00000001
-    SKF_HOTKEYACTIVE = 0x00000004
-    SKF_CONFIRMHOTKEY = 0x00000008
-
-    class _STICKYKEYS(ctypes.Structure):
-        _fields_ = [("cbSize", wintypes.UINT), ("dwFlags", wintypes.DWORD)]
-
-    def __init__(self) -> None:
-        self._active = False
-        self._orig_flags = 0
-        if sys.platform != "win32":
-            return
-        try:
-            sk = self._STICKYKEYS(cbSize=ctypes.sizeof(self._STICKYKEYS))
-            ok = ctypes.windll.user32.SystemParametersInfoW(self.SPI_GETSTICKYKEYS, sk.cbSize, ctypes.byref(sk), 0)
-            if ok and (sk.dwFlags & self.SKF_STICKYKEYSON) == 0:
-                self._orig_flags = sk.dwFlags
-                self._active = True
-        except Exception:
-            self._active = False
-
-    def suppress(self) -> None:
-        if not self._active:
-            return
-        try:
-            sk = self._STICKYKEYS(
-                cbSize=ctypes.sizeof(self._STICKYKEYS),
-                dwFlags=self._orig_flags & ~(self.SKF_HOTKEYACTIVE | self.SKF_CONFIRMHOTKEY),
-            )
-            ctypes.windll.user32.SystemParametersInfoW(self.SPI_SETSTICKYKEYS, sk.cbSize, ctypes.byref(sk), 0)
-        except Exception:
-            pass
-
-    def restore(self) -> None:
-        if not self._active:
-            return
-        try:
-            sk = self._STICKYKEYS(cbSize=ctypes.sizeof(self._STICKYKEYS), dwFlags=self._orig_flags)
-            ctypes.windll.user32.SystemParametersInfoW(self.SPI_SETSTICKYKEYS, sk.cbSize, ctypes.byref(sk), 0)
-        except Exception:
-            pass
-
-
 class BreakPhysicsGame:
     """Orchestrates 240Hz player controls, GPU particles/shadows, Impossible ragebait, Boss, and UI."""
 
@@ -151,7 +109,7 @@ class BreakPhysicsGame:
 
         self.window = None
         self.home_win_pos: tuple[int, int] | None = None
-        self._sticky_guard = _WindowsStickyKeysGuard()
+        self._sticky_guard = WindowsStickyKeysGuard()
         try:
             self.window = pygame.Window.from_display_module()
             self.home_win_pos = tuple(self.window.position)
@@ -181,6 +139,11 @@ class BreakPhysicsGame:
         self.audio.start_music()
 
         self.hud_surface = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        self._pause_dim = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        self._pause_dim.fill((8, 12, 22, 185))
+        self._victory_dim = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        self._victory_dim.fill((6, 10, 18, 175))
+        self._label_surf_cache: dict[tuple[int, str], pygame.Surface] = {}
         self.font_hero = pygame.font.SysFont("consolas", 52, bold=True)
         self.font_title = pygame.font.SysFont("consolas", 24, bold=True)
         self.font_sub = pygame.font.SysFont("consolas", 15)
@@ -206,7 +169,6 @@ class BreakPhysicsGame:
 
         self.impossible_mode = False
         self.sandbox_mode = False
-        self.fake_easy_mode = self.save_data.fake_easy_mode
 
         self.level_idx = min(self.save_data.last_level, len(self.levels) - 1)
         self.deaths = self.save_data.total_deaths
@@ -229,8 +191,7 @@ class BreakPhysicsGame:
         self.rage_level = 0.0
         self._recent_death_times: list[float] = []
         self._rage_steam_cd = 0.0
-        self._quit_dodged = False
-        self._quit_dodge_offset = 0
+        self.crack_timer = 0.0
 
         if self.fullscreen:
             self._apply_fullscreen(True)
@@ -265,7 +226,9 @@ class BreakPhysicsGame:
 
         self.prev_ghost: list[tuple[float, float]] = []
         self.curr_ghost: list[tuple[float, float]] = []
-        self.ghost_frame_idx = 0
+        self.ghost_sim_tick = 0
+        self.prev_ghost_best_score: tuple[int, float] = (-1, float("-inf"))
+        self.curr_ghost_best_score: tuple[int, float] = (-1, float("-inf"))
 
         self.toast_text = ""
         self.toast_timer = 0.0
@@ -291,7 +254,6 @@ class BreakPhysicsGame:
             pass
 
     def _restore_window_pos(self) -> None:
-        self._sticky_guard.restore()
         if not self.fullscreen and self.window is not None and self.home_win_pos is not None:
             try:
                 self.window.position = self.home_win_pos
@@ -302,7 +264,8 @@ class BreakPhysicsGame:
         try:
             ww, wh = pygame.display.get_window_size()
             if ww > 0 and wh > 0:
-                return (int(pos[0] * WIDTH / ww), int(pos[1] * HEIGHT / wh))
+                vx, vy, vw, vh = compute_letterbox_viewport(ww, wh, WIDTH, HEIGHT)
+                return (int((pos[0] - vx) * WIDTH / vw), int((pos[1] - vy) * HEIGHT / vh))
         except pygame.error:
             pass
         return pos
@@ -325,15 +288,20 @@ class BreakPhysicsGame:
         if clear_corpses:
             self.particles.clear_all()
             self.prev_ghost = []
+            self.prev_ghost_best_score = (-1, float("-inf"))
             self.level_deaths = 0
             self.level_time = 0.0
         else:
             self.particles.clear_transient_only()
-            if len(self.curr_ghost) > 10:
+            if len(self.curr_ghost) > 12 and (
+                not self.prev_ghost or self.curr_ghost_best_score >= self.prev_ghost_best_score
+            ):
                 self.prev_ghost = self.curr_ghost
+                self.prev_ghost_best_score = self.curr_ghost_best_score
 
         self.curr_ghost = []
-        self.ghost_frame_idx = 0
+        self.curr_ghost_best_score = (-1, float("-inf"))
+        self.ghost_sim_tick = 0
         self._crush_sync_accum = 0.0
 
         self.platforms = [
@@ -405,34 +373,10 @@ class BreakPhysicsGame:
             self._show_toast(prefix + lvl.name, 1.8)
 
     def _title_menu_items(self) -> list[tuple[str, str]]:
-        items: list[tuple[str, str]] = []
-        if self.save_data.last_level > 0 or self.save_data.highest_unlocked > 0:
-            st = min(self.save_data.last_level, len(self.levels) - 1) + 1
-            items.append(("continue", f"CONTINUE CAMPAIGN (STAGE {st})"))
-            items.append(("new_game", "NEW CAMPAIGN (STAGE 1)"))
-        else:
-            items.append(("new_game", "PLAY CAMPAIGN (10 LEVELS)"))
-
-        if self.save_data.impossible_last_level > 0 or self.save_data.impossible_highest > 0:
-            ist = min(self.save_data.impossible_last_level, len(self.levels) - 1) + 1
-            items.append(("continue_impossible", f"CONTINUE IMPOSSIBLE (STAGE {ist})"))
-            items.append(("new_impossible", "IMPOSSIBLE MODE (NEW RUN)"))
-        else:
-            items.append(("new_impossible", "IMPOSSIBLE MODE (TRYHARD ONLY)"))
-
-        items.append(("level_select", "LEVEL SELECT"))
-        items.append(("sandbox", "PARTICLE SANDBOX (60K GPU STRESS)"))
-        items.append(("settings", "SETTINGS"))
-        items.append(("quit", "QUIT"))
-        return items
+        return build_title_menu_items(self)
 
     def _pause_menu_items(self) -> list[tuple[str, str]]:
-        return [
-            ("resume", "RESUME GAME (ESC)"),
-            ("restart", "RESTART STAGE (R)"),
-            ("settings", "SETTINGS"),
-            ("title", "SAVE & EXIT TO TITLE"),
-        ]
+        return build_pause_menu_items()
 
     def _activate_pause_item(self, idx: int) -> None:
         items = self._pause_menu_items()
@@ -462,16 +406,7 @@ class BreakPhysicsGame:
         self.mode = "title"
 
     def _settings_items(self) -> list[tuple[str, str]]:
-        return [
-            ("music_vol", f"MUSIC VOLUME: {int(round(self.audio.music_volume * 100))}%"),
-            ("sfx_vol", f"SFX VOLUME:   {int(round(self.audio.sfx_volume * 100))}%"),
-            ("shake", f"SCREEN SHAKE: {int(round(self.shake_scale * 100))}%"),
-            ("ghost", f"GHOST REPLAY: {'ON' if self.show_ghost else 'OFF'}"),
-            ("jump_up", f"W/UP KEY JUMPS: {'ON (CLASSIC)' if self.jump_with_up else 'OFF (PRO AIM)'}"),
-            ("fullscreen", f"FULLSCREEN (F11): {'ON' if self.fullscreen else 'OFF'}"),
-            ("fake_easy", f"EASY MODE: {'ON (FOR SPIKES)' if self.fake_easy_mode else 'OFF'}"),
-            ("back", "BACK TO MENU"),
-        ]
+        return build_settings_items(self)
 
     def _show_toast(self, text: str, duration: float = 1.6) -> None:
         self.toast_text = text
@@ -504,6 +439,8 @@ class BreakPhysicsGame:
         self.hitstop_timer = 0.045
         self.shake_mag = 14.0
         self.glitch_mag = 1.0
+        if self.impossible_mode:
+            self.crack_timer = 0.55
         self.audio.play("death")
 
         # Near-miss humiliation roast in Impossible Mode!
@@ -548,11 +485,6 @@ class BreakPhysicsGame:
                 hx = bh.x + math.cos(elapsed * bh.orbit_speed) * bh.orbit_rx
                 hy = bh.y + math.sin(elapsed * bh.orbit_speed * 1.3) * bh.orbit_ry
                 holes.append((hx, hy, bh.strength, bh.radius))
-
-        if self.fake_easy_mode and self.mode == "playing":
-            hx = 640.0 + math.cos(elapsed * 0.9) * 240.0
-            hy = 260.0 + math.sin(elapsed * 1.3) * 90.0
-            holes.append((hx, hy, 560_000.0, 22.0))
 
         if lvl.is_boss and self.boss.active and not self.boss.defeated and self.boss.phase >= 3:
             bx_h = 640.0 + math.sin(elapsed * 0.9) * 140.0
@@ -636,7 +568,7 @@ class BreakPhysicsGame:
                         self._show_toast("FLOOR MELTED INTO LAVA!", 1.0)
 
         if lvl.rewind_interval > 0.0:
-            interval = lvl.rewind_interval * (0.78 if self.fake_easy_mode else 1.0)
+            interval = lvl.rewind_interval
             self.rewind_timer += dt
             if self.rewind_timer >= interval:
                 self.rewind_timer = 0.0
@@ -916,6 +848,34 @@ class BreakPhysicsGame:
                 return True
         return False
 
+    def _push_spike_triangles(self, sp: SpikeDef, color: tuple[float, float, float, float]) -> None:
+        r = self.renderer
+        step = 16.0
+        count = max(1, int(sp.w / step))
+        sw = sp.w / count
+        for i in range(count):
+            x0 = sp.x + i * sw
+            x1 = x0 + sw
+            xm = (x0 + x1) * 0.5
+            if sp.orientation == "up":
+                r.push_triangle((x0, sp.y + sp.h), (xm, sp.y), (x1, sp.y + sp.h), color)
+            else:
+                r.push_triangle((x0, sp.y), (x1, sp.y), (xm, sp.y + sp.h), color)
+
+    def _record_ghost_tick(self, lvl: LevelDef) -> None:
+        if not self.player.alive:
+            return
+        if self.ghost_sim_tick % 4 == 0:
+            self.curr_ghost.append((self.player.x, self.player.y))
+        self.ghost_sim_tick += 1
+        pcx, pcy = self.player.center()
+        gx_g, gy_g, gw_g, gh_g = self.active_goal
+        neg_dist = -math.hypot(pcx - (gx_g + gw_g * 0.5), pcy - (gy_g + gh_g * 0.5))
+        boss_dmg = (self.boss.max_hp - self.boss.hp) if lvl.is_boss else 0
+        score = (boss_dmg, neg_dist)
+        if score > self.curr_ghost_best_score:
+            self.curr_ghost_best_score = score
+
     def _draw_world(
         self,
         lvl: LevelDef,
@@ -978,39 +938,20 @@ class BreakPhysicsGame:
 
         # Normal spikes
         for sp in lvl.spikes:
-            step = 16.0
-            count = max(1, int(sp.w / step))
-            sw = sp.w / count
-            for i in range(count):
-                x0 = sp.x + i * sw
-                x1 = x0 + sw
-                xm = (x0 + x1) * 0.5
-                if sp.orientation == "up":
-                    r.push_triangle((x0, sp.y + sp.h), (xm, sp.y), (x1, sp.y + sp.h), (1.0, 0.18, 0.34, 1.0))
-                else:
-                    r.push_triangle((x0, sp.y), (x1, sp.y), (xm, sp.y + sp.h), (1.0, 0.18, 0.34, 1.0))
+            self._push_spike_triangles(sp, (1.0, 0.18, 0.34, 1.0))
 
-        # Impossible Mode: Phantom Light-Only Spikes
+        # Impossible Mode: Telegraphed Spectral Phantom Spikes
         if overlay is not None:
+            shimmer = 0.22 + 0.08 * math.sin(elapsed * 7.5)
             for sp in overlay.phantom_spikes:
                 sx_c = sp.x + sp.w * 0.5
                 sy_c = sp.y + sp.h * 0.5
                 dist = math.hypot(pcx - sx_c, pcy - sy_c)
-                alpha = max(0.0, min(1.0, (195.0 - dist) / 75.0))
-                if alpha <= 0.02:
-                    continue
-                step = 16.0
-                count = max(1, int(sp.w / step))
-                sw = sp.w / count
-                for i in range(count):
-                    x0 = sp.x + i * sw
-                    x1 = x0 + sw
-                    xm = (x0 + x1) * 0.5
-                    col_p = (0.95, 0.25, 0.95, alpha)
-                    if sp.orientation == "up":
-                        r.push_triangle((x0, sp.y + sp.h), (xm, sp.y), (x1, sp.y + sp.h), col_p)
-                    else:
-                        r.push_triangle((x0, sp.y), (x1, sp.y), (xm, sp.y + sp.h), col_p)
+                near_alpha = max(0.0, min(1.0, (260.0 - dist) / 110.0))
+                alpha = max(shimmer, near_alpha)
+                base_y = sp.y + sp.h - 3.0 if sp.orientation == "up" else sp.y
+                r.push_rect(sp.x, base_y, sp.w, 3.0, (1.0, 0.35, 1.0, max(0.45, alpha)))
+                self._push_spike_triangles(sp, (0.95, 0.25, 0.95, alpha))
 
             # Fake checkpoint flag
             if overlay.fake_checkpoint is not None:
@@ -1099,7 +1040,7 @@ class BreakPhysicsGame:
                 r.push_rect(dx_p - 1.5, dy_p - 5.0, 3.0, 10.0, (1.0, 0.15, 0.25, 0.75))
 
         if self.show_ghost and self.mode == "playing" and self.prev_ghost:
-            gidx = min(self.ghost_frame_idx, len(self.prev_ghost) - 1)
+            gidx = min(self.ghost_sim_tick // 4, len(self.prev_ghost) - 1)
             gx_p, gy_p = self.prev_ghost[gidx]
             r.push_rect(gx_p, gy_p, Player.WIDTH, Player.HEIGHT, (0.55, 0.75, 1.0, 0.26))
 
@@ -1151,305 +1092,22 @@ class BreakPhysicsGame:
 
         return lights[:6]
 
+    def _get_label_surface(self, font: pygame.font.Font, label: str) -> pygame.Surface:
+        key = (id(font), label)
+        surf = self._label_surf_cache.get(key)
+        if surf is None:
+            surf = font.render(label, True, (255, 255, 255))
+            self._label_surf_cache[key] = surf
+        return surf
+
     def _draw_hud(
         self,
         lvl: LevelDef,
         fps: float,
         frame_ms: float,
-        rideables: list[tuple[float, float, float, float, object]],
+        rideables: list[tuple[float, float, float, float, object]] | None = None,
     ) -> None:
-        surf = self.hud_surface
-        surf.fill((0, 0, 0, 0))
-        self._menu_hitboxes = []
-        self._update_hitboxes = []
-
-        if self.mode == "title":
-            t_main = self.font_hero.render("LAWBREAKER // 404", True, (240, 248, 255))
-            t_sub = self.font_title.render("UNFAIR GPU PHYSICS-BREAKING RAGE PLATFORMER", True, (110, 240, 210))
-            surf.blit(t_main, (WIDTH * 0.5 - t_main.get_width() * 0.5, 76))
-            surf.blit(t_sub, (WIDTH * 0.5 - t_sub.get_width() * 0.5, 140))
-
-            items = self._title_menu_items()
-            self.menu_cursor = self.menu_cursor % len(items)
-            for i, (action, label) in enumerate(items):
-                sel = i == self.menu_cursor
-                is_imp = "impossible" in action
-                if sel:
-                    col = (255, 100, 145) if is_imp else (95, 255, 210)
-                else:
-                    col = (235, 150, 175) if is_imp else (185, 200, 225)
-                prefix = "> " if sel else "  "
-                txt = self.font_title.render(prefix + label, True, col)
-                x = int(WIDTH * 0.5 - txt.get_width() * 0.5)
-                if action == "quit":
-                    x += self._quit_dodge_offset
-                y = 215 + i * 48
-                surf.blit(txt, (x, y))
-                self._menu_hitboxes.append((pygame.Rect(x - 16, y - 4, txt.get_width() + 32, txt.get_height() + 8), i))
-
-            foot = self.font_sub.render(
-                f"Campaign Stage {min(self.save_data.last_level + 1, len(self.levels))}  |  Impossible Stage {min(self.save_data.impossible_last_level + 1, len(self.levels))} ({self.save_data.impossible_deaths}D)  |  Mouse / Keys",
-                True,
-                (145, 165, 195),
-            )
-            surf.blit(foot, (WIDTH * 0.5 - foot.get_width() * 0.5, HEIGHT - 42))
-
-            ver_lbl = self.font_sub.render(f"v{__version__}", True, (110, 145, 180))
-            surf.blit(ver_lbl, (28, HEIGHT - 42))
-
-            u_state, u_rel, u_prog, u_msg, u_dismissed = self.updater.snapshot()
-            if u_state == "available" and u_rel is not None and not u_dismissed:
-                card = pygame.Rect(WIDTH - 418, HEIGHT - 178, 390, 118)
-                pygame.draw.rect(surf, (16, 24, 38, 240), card, border_radius=8)
-                pygame.draw.rect(surf, (90, 255, 195, 235), card, width=2, border_radius=8)
-                u_hdr = self.font_hud.render(f"UPDATE AVAILABLE: {u_rel.tag_name}", True, (95, 255, 205))
-                u_note = self.font_proj.render(u_rel.notes[:44], True, (185, 205, 230))
-                surf.blit(u_hdr, (card.x + 14, card.y + 12))
-                surf.blit(u_note, (card.x + 14, card.y + 38))
-                btn_upd = pygame.Rect(card.x + 14, card.y + 70, 190, 32)
-                btn_lat = pygame.Rect(card.x + 216, card.y + 70, 96, 32)
-                pygame.draw.rect(surf, (30, 165, 125, 235), btn_upd, border_radius=5)
-                pygame.draw.rect(surf, (55, 68, 92, 220), btn_lat, border_radius=5)
-                t_upd = self.font_proj.render("UPDATE & RESTART", True, (255, 255, 255))
-                t_lat = self.font_proj.render("LATER", True, (220, 230, 245))
-                surf.blit(t_upd, (btn_upd.centerx - t_upd.get_width() // 2, btn_upd.centery - t_upd.get_height() // 2))
-                surf.blit(t_lat, (btn_lat.centerx - t_lat.get_width() // 2, btn_lat.centery - t_lat.get_height() // 2))
-                self._update_hitboxes.append((btn_upd, "update"))
-                self._update_hitboxes.append((btn_lat, "later"))
-            elif u_state == "downloading" and u_rel is not None:
-                box = pygame.Rect(WIDTH - 360, HEIGHT - 98, 332, 54)
-                pygame.draw.rect(surf, (16, 24, 38, 235), box, border_radius=6)
-                pygame.draw.rect(surf, (90, 235, 255, 220), box, width=2, border_radius=6)
-                dl_t = self.font_proj.render(f"DOWNLOADING {u_rel.tag_name}: {int(u_prog * 100)}%", True, (225, 245, 255))
-                surf.blit(dl_t, (box.x + 12, box.y + 8))
-                pygame.draw.rect(surf, (40, 52, 72, 220), (box.x + 12, box.y + 32, box.w - 24, 10), border_radius=3)
-                pygame.draw.rect(surf, (65, 235, 200, 245), (box.x + 12, box.y + 32, int((box.w - 24) * u_prog), 10), border_radius=3)
-            else:
-                chk_rect = pygame.Rect(WIDTH - 168, HEIGHT - 48, 144, 28)
-                pygame.draw.rect(surf, (24, 32, 48, 210), chk_rect, border_radius=5)
-                pygame.draw.rect(surf, (95, 165, 215, 180), chk_rect, width=1, border_radius=5)
-                chk_t = self.font_proj.render("CHECK UPDATES", True, (170, 215, 250))
-                surf.blit(chk_t, (chk_rect.centerx - chk_t.get_width() // 2, chk_rect.centery - chk_t.get_height() // 2))
-                self._update_hitboxes.append((chk_rect, "check"))
-                if u_msg:
-                    m_col = (255, 145, 160) if u_state == "error" else (145, 225, 195)
-                    ms = self.font_proj.render(u_msg[:56], True, m_col)
-                    surf.blit(ms, (WIDTH - ms.get_width() - 24, HEIGHT - 70))
-
-            if self.toast_timer > 0.0 and self.toast_text:
-                bt = self.font_title.render(self.toast_text, True, (255, 145, 165))
-                surf.blit(bt, (WIDTH * 0.5 - bt.get_width() * 0.5, HEIGHT - 82))
-            return
-
-        if self.mode == "level_select":
-            mode_lbl = "IMPOSSIBLE" if self.level_select_impossible else "CAMPAIGN"
-            hdr = self.font_banner.render(
-                f"SELECT LEVEL [{mode_lbl}]  (Tab: Switch | U: Unlock | Esc: Back)",
-                True,
-                (255, 110, 155) if self.level_select_impossible else (110, 245, 210),
-            )
-            surf.blit(hdr, (WIDTH * 0.5 - hdr.get_width() * 0.5, 38))
-            unlocked_cap = self.save_data.impossible_highest if self.level_select_impossible else self.save_data.highest_unlocked
-            rec_map = self.save_data.impossible_levels if self.level_select_impossible else self.save_data.levels
-            for i, lv in enumerate(self.levels):
-                unlocked = i <= unlocked_cap
-                sel = i == self.level_select_cursor
-                rec = rec_map.get(str(i))
-                stat = ""
-                if rec and rec.cleared and rec.best_time is not None:
-                    stat = f"  [BEST {rec.best_time:.2f}s | {rec.fewest_deaths}D]"
-                elif not unlocked:
-                    stat = "  [LOCKED]"
-                col = (95, 255, 210) if sel else ((225, 235, 250) if unlocked else (110, 120, 140))
-                prefix = "> " if sel else "  "
-                line = self.font_title.render(prefix + lv.name + stat, True, col)
-                x, y = 140, 114 + i * 50
-                surf.blit(line, (x, y))
-                self._menu_hitboxes.append((pygame.Rect(x - 12, y - 4, line.get_width() + 24, line.get_height() + 8), i))
-            if self.toast_timer > 0.0 and self.toast_text:
-                bt = self.font_title.render(self.toast_text, True, (255, 145, 165))
-                surf.blit(bt, (WIDTH * 0.5 - bt.get_width() * 0.5, HEIGHT - 54))
-            return
-
-        if self.mode == "settings":
-            hdr = self.font_banner.render("SETTINGS  (Left/Right or Click | Esc: Back)", True, (110, 245, 210))
-            surf.blit(hdr, (WIDTH * 0.5 - hdr.get_width() * 0.5, 64))
-            items = self._settings_items()
-            self.settings_cursor = self.settings_cursor % len(items)
-            for i, (key, label) in enumerate(items):
-                sel = i == self.settings_cursor
-                col = (255, 125, 165) if (key == "fake_easy" and sel) else ((95, 255, 210) if sel else (200, 215, 240))
-                prefix = "> " if sel else "  "
-                txt = self.font_banner.render(prefix + label, True, col)
-                x = int(WIDTH * 0.5 - txt.get_width() * 0.5)
-                y = 165 + i * 58
-                surf.blit(txt, (x, y))
-                self._menu_hitboxes.append((pygame.Rect(x - 16, y - 4, txt.get_width() + 32, txt.get_height() + 8), i))
-            if self.toast_timer > 0.0 and self.toast_text:
-                bt = self.font_title.render(self.toast_text, True, (255, 185, 115))
-                surf.blit(bt, (WIDTH * 0.5 - bt.get_width() * 0.5, HEIGHT - 54))
-            return
-
-        # Playing / Victory HUD
-        tag = " [SANDBOX]" if self.sandbox_mode else (" [IMPOSSIBLE]" if self.impossible_mode else "")
-        t1 = self.font_title.render(lvl.name + tag, True, (255, 130, 165) if self.impossible_mode else (240, 246, 255))
-        t2 = self.font_sub.render(lvl.subtitle, True, (155, 175, 210))
-        surf.blit(t1, (32, 26))
-        surf.blit(t2, (32, 54))
-
-        stats_str = f"DEATHS: {self.deaths}   TIME: {self.total_time:06.2f}s"
-        st = self.font_title.render(stats_str, True, (255, 105, 130))
-        surf.blit(st, (WIDTH - st.get_width() - 32, 26))
-
-        if self.impossible_mode:
-            r_pct = int(round(self.rage_level * 100))
-            r_col = (255, max(45, 210 - r_pct * 2), 95)
-            r_txt = self.font_hud.render(f"RAGE: {r_pct:3d}%  |  H: HEATMAP {'ON' if self.show_heatmap else 'OFF'}", True, r_col)
-            surf.blit(r_txt, (WIDTH - r_txt.get_width() - 32, 58))
-
-        if self.sandbox_mode:
-            ht = self.font_sub.render("SANDBOX: F2 Next Stage | F5 +15k Particles | F3 Telemetry | Esc Menu", True, (150, 170, 200))
-            surf.blit(ht, (32, HEIGHT - 24))
-        elif lvl.hint:
-            ht = self.font_sub.render(lvl.hint, True, (150, 170, 200))
-            surf.blit(ht, (32, HEIGHT - 24))
-
-        if lvl.rewind_interval > 0.0:
-            rem = max(0.0, lvl.rewind_interval * (0.78 if self.fake_easy_mode else 1.0) - self.rewind_timer)
-            rw_txt = self.font_hud.render(f"REWIND IN {rem:.1f}s", True, (215, 140, 255))
-            surf.blit(rw_txt, (WIDTH - rw_txt.get_width() - 32, 82 if self.impossible_mode else 58))
-
-        overlay = self._current_overlay()
-        if overlay is not None:
-            for lx, ly, lmsg in overlay.lying_hints:
-                lh = self.font_hud.render(lmsg, True, (90, 255, 165))
-                surf.blit(lh, (lx, ly))
-
-        if lvl.is_boss and self.boss.active and not self.boss.defeated:
-            bar_w = 380
-            bx = WIDTH // 2 - bar_w // 2
-            by = 80
-            pygame.draw.rect(surf, (45, 20, 35, 220), (bx, by, bar_w, 24), border_radius=4)
-            fill_w = int(bar_w * (self.boss.hp / self.boss.max_hp))
-            pygame.draw.rect(surf, (255, 55, 105, 240), (bx + 2, by + 2, max(0, fill_w - 4), 20), border_radius=3)
-            b_lbl = self.font_hud.render(
-                f"THE COMPILER [P{self.boss.phase}/3]  HP: {self.boss.hp}/{self.boss.max_hp}",
-                True,
-                (255, 245, 250),
-            )
-            surf.blit(b_lbl, (WIDTH // 2 - b_lbl.get_width() // 2, by + 4))
-
-            if self.boss.club_active:
-                v0, v1, v2, v3 = self.boss.club_quad()
-                cx_c = (v0[0] + v2[0]) * 0.5
-                cy_c = (v0[1] + v2[1]) * 0.5
-                lbl = self.font_block.render("WARNING!", True, (255, 255, 255))
-                rot = pygame.transform.rotate(lbl, -math.degrees(self.boss.club_angle))
-                surf.blit(rot, (cx_c - rot.get_width() * 0.5, cy_c - rot.get_height() * 0.5))
-
-            for node in self.boss.nodes:
-                if node.alive:
-                    ntxt = self.font_sub.render("REFACTOR", True, (180, 255, 220))
-                    surf.blit(ntxt, (node.x - ntxt.get_width() * 0.5, node.y - 38))
-
-        for rp in self.physics.dynamic_polys:
-            if rp.label and math.isfinite(rp.x) and math.isfinite(rp.y) and math.isfinite(rp.angle):
-                ang_deg = -math.degrees(rp.angle)
-                font = self.font_proj if rp.lethal_projectile else self.font_block
-                txt_surf = font.render(rp.label, True, (255, 255, 255))
-                rot = pygame.transform.rotate(txt_surf, ang_deg)
-                surf.blit(rot, (rp.x - rot.get_width() * 0.5, rp.y - rot.get_height() * 0.5))
-
-        if self.show_telemetry:
-            corpses_n = len(self.particles.corpse_rects)
-            tel = (
-                f"FPS:{fps:5.1f} ({frame_ms:4.1f}ms) | "
-                f"GPU Particles:{self.particles.active_count:,}/{MAX_PARTICLES:,} | "
-                f"Bodies:{len(self.physics.dynamic_polys)} | "
-                f"CorpseCells:{corpses_n} | 240Hz"
-            )
-            badge = self.font_hud.render(tel, True, (110, 245, 200))
-            tel_y = 112 if (lvl.is_boss and self.boss.active and not self.boss.defeated) else 80
-            surf.blit(badge, (32, tel_y))
-
-        if self.fake_crash_timer > 0.0:
-            box = pygame.Rect(WIDTH // 2 - 220, 96, 440, 128)
-            pygame.draw.rect(surf, (238, 238, 242, 240), box, border_radius=6)
-            pygame.draw.rect(surf, (180, 40, 60, 255), box, width=3, border_radius=6)
-            c1 = self.font_title.render("LAWBREAKER // 404 is not responding", True, (25, 25, 35))
-            c2 = self.font_sub.render("Just kidding. Keep jumping!", True, (90, 30, 45))
-            surf.blit(c1, (box.centerx - c1.get_width() // 2, box.y + 28))
-            surf.blit(c2, (box.centerx - c2.get_width() // 2, box.y + 72))
-
-        if self.mode == "paused":
-            dim = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-            dim.fill((8, 12, 22, 185))
-            surf.blit(dim, (0, 0))
-            panel = pygame.Rect(WIDTH // 2 - 260, 170, 520, 360)
-            pygame.draw.rect(surf, (18, 24, 38, 240), panel, border_radius=10)
-            pygame.draw.rect(surf, (95, 255, 210, 230), panel, width=2, border_radius=10)
-            phdr = self.font_banner.render("PAUSED", True, (95, 255, 210))
-            psub = self.font_sub.render(lvl.name, True, (165, 185, 220))
-            surf.blit(phdr, (panel.centerx - phdr.get_width() // 2, panel.y + 26))
-            surf.blit(psub, (panel.centerx - psub.get_width() // 2, panel.y + 72))
-            pitems = self._pause_menu_items()
-            self.pause_cursor = self.pause_cursor % len(pitems)
-            for i, (_act, label) in enumerate(pitems):
-                sel = i == self.pause_cursor
-                col = (95, 255, 210) if sel else (210, 222, 245)
-                prefix = "> " if sel else "  "
-                txt = self.font_title.render(prefix + label, True, col)
-                tx = int(panel.centerx - txt.get_width() * 0.5)
-                ty = panel.y + 124 + i * 52
-                surf.blit(txt, (tx, ty))
-                self._menu_hitboxes.append((pygame.Rect(tx - 16, ty - 4, txt.get_width() + 32, txt.get_height() + 8), i))
-            return
-
-        if self.mode == "victory":
-            dim = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-            dim.fill((6, 10, 18, 175))
-            surf.blit(dim, (0, 0))
-            card = pygame.Rect(WIDTH // 2 - 330, 150, 660, 390)
-            border_col = (255, 105, 155, 240) if self.impossible_mode else (90, 255, 185, 240)
-            pygame.draw.rect(surf, (15, 21, 34, 242), card, border_radius=12)
-            pygame.draw.rect(surf, border_col, card, width=3, border_radius=12)
-
-            if self.sandbox_mode:
-                mode_tag = "PARTICLE SANDBOX"
-                hdr_txt = "SANDBOX RUN COMPLETE!"
-            elif self.impossible_mode:
-                mode_tag = "IMPOSSIBLE MODE"
-                hdr_txt = "IMPOSSIBLE MODE CONQUERED!!"
-            else:
-                mode_tag = "STANDARD CAMPAIGN"
-                hdr_txt = "200 OK // COMPILER DEFEATED!"
-
-            overall_rank = "S" if self.run_deaths == 0 else ("A" if self.run_deaths <= 8 else ("B" if self.run_deaths <= 25 else "C"))
-            v1 = self.font_banner.render(hdr_txt, True, (90, 255, 185) if not self.impossible_mode else (255, 115, 165))
-            v_mode = self.font_hud.render(f"MODE: {mode_tag}   |   STAGES: {len(self.levels)}/{len(self.levels)}", True, (165, 190, 225))
-            v_rank = self.font_hero.render(f"RANK {overall_rank}", True, (255, 220, 95))
-            v_stats = self.font_title.render(
-                f"CLEAR TIME: {self.total_time:.2f}s   |   RUN DEATHS: {self.run_deaths}",
-                True,
-                (240, 248, 255),
-            )
-            v_tot = self.font_sub.render(
-                f"Career Deaths ({mode_tag}): {self.deaths}",
-                True,
-                (170, 185, 215),
-            )
-            v_foot = self.font_hud.render("R: Play Again   |   Esc: Title Screen   |   Screenshot to Share!", True, (110, 245, 210))
-            surf.blit(v1, (card.centerx - v1.get_width() // 2, card.y + 32))
-            surf.blit(v_mode, (card.centerx - v_mode.get_width() // 2, card.y + 84))
-            surf.blit(v_rank, (card.centerx - v_rank.get_width() // 2, card.y + 132))
-            surf.blit(v_stats, (card.centerx - v_stats.get_width() // 2, card.y + 216))
-            surf.blit(v_tot, (card.centerx - v_tot.get_width() // 2, card.y + 266))
-            surf.blit(v_foot, (card.centerx - v_foot.get_width() // 2, card.y + 332))
-        elif self.toast_timer > 0.0 and self.toast_text:
-            alpha = int(min(1.0, self.toast_timer * 2.5) * 255)
-            bt = self.font_banner.render(self.toast_text, True, (255, 240, 245))
-            bt.set_alpha(alpha)
-            surf.blit(bt, (WIDTH * 0.5 - bt.get_width() * 0.5, 114))
+        draw_hud(self, lvl, fps, frame_ms, WIDTH, HEIGHT)
 
     def _activate_title_item(self, idx: int) -> bool:
         items = self._title_menu_items()
@@ -1552,14 +1210,6 @@ class BreakPhysicsGame:
         elif key == "fullscreen":
             self._apply_fullscreen(not self.fullscreen)
             self.save_data.fullscreen = self.fullscreen
-        elif key == "fake_easy":
-            self.fake_easy_mode = not self.fake_easy_mode
-            self.save_data.fake_easy_mode = self.fake_easy_mode
-            if self.fake_easy_mode:
-                self.audio.play("win")
-                self._show_toast("EASY MODE ENABLED (FOR THE SPIKES)!", 1.8)
-            else:
-                self._show_toast("EASY MODE DISABLED", 1.0)
         elif key == "back":
             self.mode = self._settings_return_mode
         self.save_data.save()
@@ -1626,15 +1276,7 @@ class BreakPhysicsGame:
                     for rect, idx in self._menu_hitboxes:
                         if rect.collidepoint(hx, hy):
                             if self.mode == "title":
-                                items = self._title_menu_items()
-                                act, _ = items[idx % len(items)]
-                                if act == "quit" and self.save_data.impossible_deaths >= 10 and not self._quit_dodged:
-                                    self._quit_dodged = True
-                                    self._quit_dodge_offset = 210
-                                    self.audio.play("warp")
-                                    self._show_toast("NICE TRY — NO ESCAPE!", 1.3)
-                                else:
-                                    self.menu_cursor = idx
+                                self.menu_cursor = idx
                             elif self.mode == "level_select":
                                 self.level_select_cursor = idx
                             elif self.mode == "settings":
@@ -1872,6 +1514,7 @@ class BreakPhysicsGame:
             self.fake_crash_timer = max(0.0, self.fake_crash_timer - raw_dt)
             self.shake_mag = max(0.0, self.shake_mag - raw_dt * 38.0)
             self.glitch_mag = max(0.0, self.glitch_mag - raw_dt * 2.8)
+            self.crack_timer = max(0.0, self.crack_timer - raw_dt)
             self.warp_pulse = max(0.0, self.warp_pulse - raw_dt * 2.2)
             self.tilt_rad += (self.target_tilt_rad - self.tilt_rad) * min(1.0, raw_dt * 6.0)
             target_mirror = 1.0 if (self.impossible_mode and self.mirror_active and self.mode == "playing") else 0.0
@@ -1890,18 +1533,25 @@ class BreakPhysicsGame:
                         life_range=(0.2, 0.45), up_bias=-110.0,
                     )
 
-            if self.mode == "playing" and lvl.window_troll and not self.fullscreen and self.window is not None and self.home_win_pos is not None:
-                self._win_shake_accum += raw_dt
-                if self._win_shake_accum >= 1.0 / 30.0:
-                    self._win_shake_accum = 0.0
-                    try:
-                        w_shake = int((6 + self.shake_mag * 0.7) * self.shake_scale)
-                        self.window.position = (
-                            self.home_win_pos[0] + int(math.sin(elapsed * 26.0) * w_shake),
-                            self.home_win_pos[1] + int(math.cos(elapsed * 31.0) * (w_shake // 2)),
-                        )
-                    except Exception:
-                        pass
+            viewport_shake = (0, 0)
+            if self.mode == "playing" and lvl.window_troll:
+                w_shake = int((6 + self.shake_mag * 0.7) * self.shake_scale)
+                if self.fullscreen:
+                    viewport_shake = (
+                        int(math.sin(elapsed * 26.0) * w_shake),
+                        int(math.cos(elapsed * 31.0) * (w_shake // 2)),
+                    )
+                elif self.window is not None and self.home_win_pos is not None:
+                    self._win_shake_accum += raw_dt
+                    if self._win_shake_accum >= 1.0 / 30.0:
+                        self._win_shake_accum = 0.0
+                        try:
+                            self.window.position = (
+                                self.home_win_pos[0] + int(math.sin(elapsed * 26.0) * w_shake),
+                                self.home_win_pos[1] + int(math.cos(elapsed * 31.0) * (w_shake // 2)),
+                            )
+                        except Exception:
+                            pass
 
             if self.mode == "playing" and not self.player.alive:
                 self.respawn_timer -= raw_dt
@@ -2007,10 +1657,7 @@ class BreakPhysicsGame:
                     for hx, hy, hs, _ in holes:
                         self.physics.apply_black_hole(hx, hy, hs, SIM_DT)
                     self.physics.step(SIM_DT, HEIGHT)
-
-                if not transitioned and self.player.alive:
-                    self.curr_ghost.append((self.player.x, self.player.y))
-                    self.ghost_frame_idx += 1
+                    self._record_ghost_tick(lvl)
             else:
                 sim_accum = 0.0
 
@@ -2060,7 +1707,7 @@ class BreakPhysicsGame:
                 self._rng.uniform(-eff_shake, eff_shake),
             )
             chaos = min(1.0, self.glitch_mag + (0.35 if self.player.gravity_sign < 0.0 else 0.0))
-            crack_active = 1.0 if (self.impossible_mode and self.save_data.impossible_deaths >= 15 and self.mode != "victory") else 0.0
+            crack_active = min(1.0, self.crack_timer * 2.5) if self.mode != "victory" else 0.0
 
             self._draw_world(lvl, elapsed, holes, rideables)
             fps = self.clock.get_fps()
@@ -2085,6 +1732,7 @@ class BreakPhysicsGame:
                 hud_surface=self.hud_surface,
                 mirror=self.mirror_blend,
                 crack=crack_active,
+                viewport_offset=viewport_shake,
             )
 
             pygame.display.flip()
@@ -2098,7 +1746,12 @@ class BreakPhysicsGame:
                 self.save_data.last_level = self.level_idx
                 self.save_data.campaign_time = self.total_time
             self.save_data.save()
+        self.close()
+
+    def close(self) -> None:
+        """Restores OS/window state, releases GPU resources, and shuts down Pygame."""
         self._sticky_guard.restore()
         self._apply_fullscreen(False)
         self._restore_window_pos()
+        self.renderer.release()
         pygame.quit()

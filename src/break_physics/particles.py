@@ -207,8 +207,18 @@ class GPUParticleSystem:
 
         self.ssbo = ctx.buffer(reserve=max_particles * 48)
         self.plat_ssbo = ctx.buffer(reserve=MAX_PLATFORMS * 16)
-        self.counter_ssbo = ctx.buffer(data=b"\x00\x00\x00\x00")
-        self.grid_ssbo = ctx.buffer(reserve=GRID_TOTAL * 4)
+        self._counter_ssbos = [
+            ctx.buffer(data=b"\x00\x00\x00\x00"),
+            ctx.buffer(data=b"\x00\x00\x00\x00"),
+        ]
+        self._grid_ssbos = [
+            ctx.buffer(reserve=GRID_TOTAL * 4),
+            ctx.buffer(reserve=GRID_TOTAL * 4),
+        ]
+        self._ping_idx = 0
+        self._has_prev_step = False
+        self.counter_ssbo = self._counter_ssbos[0]
+        self.grid_ssbo = self._grid_ssbos[0]
 
         self.corpse_grid = np.zeros((GRID_H, GRID_W), dtype=np.uint16)
         self.lava_grid = np.zeros((GRID_H, GRID_W), dtype=np.uint16)
@@ -228,7 +238,14 @@ class GPUParticleSystem:
 
     def clear_all(self) -> None:
         self.ssbo.clear()
-        self.grid_ssbo.clear()
+        for buf in self._grid_ssbos:
+            buf.clear()
+        for buf in self._counter_ssbos:
+            buf.write(b"\x00\x00\x00\x00")
+        self._ping_idx = 0
+        self._has_prev_step = False
+        self.grid_ssbo = self._grid_ssbos[0]
+        self.counter_ssbo = self._counter_ssbos[0]
         self.cursor = 0
         self.active_count = 0
         self.corpse_grid.fill(0)
@@ -395,6 +412,12 @@ class GPUParticleSystem:
             self.plat_ssbo.write(np.ascontiguousarray(platforms_arr[:num_p], dtype=np.float32).tobytes())
         return num_p
 
+    def _read_grid_buffer(self, buf: moderngl.Buffer, spawn_xy: tuple[float, float]) -> None:
+        raw_grid = np.frombuffer(buf.read(), dtype=np.uint32).reshape((GRID_H, GRID_W))
+        self.corpse_grid = (raw_grid & 0xFFFF).astype(np.uint16)
+        self.lava_grid = (raw_grid >> 16).astype(np.uint16)
+        self._rebuild_corpse_rects(spawn_xy)
+
     def step(
         self,
         platforms_arr: np.ndarray,
@@ -409,6 +432,16 @@ class GPUParticleSystem:
         spawn_xy: tuple[float, float] = (80.0, 520.0),
         sync_grid: bool = False,
     ) -> int:
+        w_idx = self._ping_idx
+        r_idx = 1 - w_idx
+
+        # Read previous frame's double-buffered outputs before dispatching to avoid GPU->CPU stalls.
+        if not sync_grid and self._has_prev_step:
+            if self._frame_counter % 3 == 0:
+                self._read_grid_buffer(self._grid_ssbos[r_idx], spawn_xy)
+            if self._frame_counter % 6 == 0:
+                self.active_count = struct.unpack("I", self._counter_ssbos[r_idx].read())[0]
+
         num_p = self.sync_platforms(platforms_arr)
 
         num_h = min(4, len(holes_list))
@@ -416,13 +449,15 @@ class GPUParticleSystem:
         for i in range(num_h):
             holes_pad[i] = holes_list[i]
 
-        self.counter_ssbo.write(b"\x00\x00\x00\x00")
-        self.grid_ssbo.clear()
+        write_counter = self._counter_ssbos[w_idx]
+        write_grid = self._grid_ssbos[w_idx]
+        write_counter.write(b"\x00\x00\x00\x00")
+        write_grid.clear()
 
         self.ssbo.bind_to_storage_buffer(0)
         self.plat_ssbo.bind_to_storage_buffer(1)
-        self.counter_ssbo.bind_to_storage_buffer(2)
-        self.grid_ssbo.bind_to_storage_buffer(3)
+        write_counter.bind_to_storage_buffer(2)
+        write_grid.bind_to_storage_buffer(3)
 
         self.compute["u_max_particles"].value = self.max_particles
         self.compute["u_num_platforms"].value = num_p
@@ -441,12 +476,12 @@ class GPUParticleSystem:
         self.ctx.memory_barrier(moderngl.SHADER_STORAGE_BARRIER_BIT)
 
         self._frame_counter += 1
-        if sync_grid or (self._frame_counter % 3 == 0):
-            raw_grid = np.frombuffer(self.grid_ssbo.read(), dtype=np.uint32).reshape((GRID_H, GRID_W))
-            self.corpse_grid = (raw_grid & 0xFFFF).astype(np.uint16)
-            self.lava_grid = (raw_grid >> 16).astype(np.uint16)
-            self._rebuild_corpse_rects(spawn_xy)
+        if sync_grid:
+            self._read_grid_buffer(write_grid, spawn_xy)
+            self.active_count = struct.unpack("I", write_counter.read())[0]
 
-        if self._frame_counter % 6 == 0:
-            self.active_count = struct.unpack("I", self.counter_ssbo.read())[0]
+        self.grid_ssbo = write_grid
+        self.counter_ssbo = write_counter
+        self._ping_idx = r_idx
+        self._has_prev_step = True
         return self.active_count

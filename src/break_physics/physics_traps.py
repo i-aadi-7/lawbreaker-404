@@ -33,12 +33,9 @@ class RigidPoly:
     no_self_collide_group: int = 0
     ttl: float | None = None
     inv_mass: float = 0.0
-    inv_inertia: float = 0.0
 
     def __post_init__(self) -> None:
         self.inv_mass = 0.0 if self.mass <= 0.0 else 1.0 / self.mass
-        inertia = self.mass * (self.w * self.w + self.h * self.h) / 12.0
-        self.inv_inertia = 0.0 if inertia <= 0.0 else 1.0 / inertia
 
     def world_verts(self) -> list[tuple[float, float]]:
         c = math.cos(self.angle)
@@ -85,6 +82,9 @@ class Seesaw:
     def surface_y_at(self, px: float) -> float:
         dx = px - self.pivot_x
         return self.pivot_y + dx * math.tan(self.angle) - self.thickness * 0.5
+
+    def bottom_y_at(self, px: float) -> float:
+        return self.surface_y_at(px) + self.thickness
 
     def add_torque(self, world_x: float, force_y: float) -> None:
         self.external_torque += (world_x - self.pivot_x) * force_y

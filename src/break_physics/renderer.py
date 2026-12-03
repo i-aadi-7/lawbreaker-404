@@ -8,6 +8,24 @@ import numpy as np
 import pygame
 
 
+def compute_letterbox_viewport(
+    win_w: int,
+    win_h: int,
+    target_w: int = 1280,
+    target_h: int = 720,
+    offset_xy: tuple[int, int] = (0, 0),
+) -> tuple[int, int, int, int]:
+    """Computes a centered 16:9 viewport inside any window resolution."""
+    if win_w <= 0 or win_h <= 0:
+        return (offset_xy[0], offset_xy[1], target_w, target_h)
+    scale = min(win_w / target_w, win_h / target_h)
+    vw = max(1, int(round(target_w * scale)))
+    vh = max(1, int(round(target_h * scale)))
+    vx = (win_w - vw) // 2 + offset_xy[0]
+    vy = (win_h - vh) // 2 + offset_xy[1]
+    return (vx, vy, vw, vh)
+
+
 BG_VERT = """
 #version 330
 in vec2 in_pos;
@@ -262,8 +280,12 @@ uniform vec4 u_holes[4];
 void main() {
     vec2 uv = v_uv;
 
-    if (u_mirror > 0.001) {
-        uv.x = mix(uv.x, 1.0 - uv.x, u_mirror);
+    float mirror_trans = sin(clamp(u_mirror, 0.0, 1.0) * 3.14159265);
+    if (u_mirror >= 0.5) {
+        uv.x = 1.0 - uv.x;
+    }
+    if (mirror_trans > 0.01) {
+        uv.x += sin(uv.y * 42.0 + u_time * 32.0) * 0.025 * mirror_trans;
     }
 
     if (abs(u_tilt) > 0.0005) {
@@ -333,8 +355,8 @@ void main() {
     col *= mix(0.76, 1.0, vig);
     col *= 0.97 + 0.03 * sin(v_uv.y * u_res.y * 1.5);
 
-    // Persistent cracked monitor & fake stuck dead pixel in Impossible Mode
-    if (u_crack > 0.5) {
+    // Brief impact screen crack shader in Impossible Mode
+    if (u_crack > 0.01) {
         vec2 origin = vec2(0.84, 0.80);
         vec2 dp = (v_uv - origin) * vec2(u_res.x / u_res.y, 1.0);
         float d = length(dp);
@@ -342,12 +364,7 @@ void main() {
         float rays = abs(sin(ang * 7.0 + sin(d * 24.0) * 0.8));
         float crack_line = smoothstep(0.035, 0.0, rays * max(d, 0.02)) * smoothstep(0.32, 0.01, d);
         float ring = smoothstep(0.006, 0.0, abs(d - 0.09)) + smoothstep(0.005, 0.0, abs(d - 0.19));
-        col += vec3(0.82, 0.92, 1.0) * clamp(crack_line + ring * 0.65, 0.0, 1.0) * 0.55;
-        // One bright stuck dead pixel
-        vec2 px = v_uv * u_res;
-        if (length(px - vec2(1075.0, 575.0)) < 1.8) {
-            col = vec3(0.10, 1.0, 0.25);
-        }
+        col += vec3(0.82, 0.92, 1.0) * clamp(crack_line + ring * 0.65, 0.0, 1.0) * 0.55 * clamp(u_crack, 0.0, 1.0);
     }
 
     f_color = vec4(col, 1.0);
@@ -360,7 +377,7 @@ in vec2 v_uv;
 out vec4 f_color;
 uniform sampler2D u_hud;
 void main() {
-    f_color = texture(u_hud, v_uv);
+    f_color = texture(u_hud, vec2(v_uv.x, 1.0 - v_uv.y));
 }
 """
 
@@ -451,6 +468,7 @@ class GLRenderer:
 
         self._tri_scratch = np.zeros((self.max_world_verts, 6), dtype=np.float32)
         self._tri_count = 0
+        self._last_hud_bytes: bytes | None = None
 
     def begin_batch(self) -> None:
         self._tri_count = 0
@@ -535,6 +553,7 @@ class GLRenderer:
         hud_surface: pygame.Surface,
         mirror: float = 0.0,
         crack: float = 0.0,
+        viewport_offset: tuple[int, int] = (0, 0),
     ) -> None:
         # 1. Scene Pass
         self.scene_fbo.use()
@@ -600,13 +619,16 @@ class GLRenderer:
 
         # 4. Final Post-Process Composition
         self.ctx.screen.use()
+        dw, dh = self.width, self.height
         try:
-            dw, dh = pygame.display.get_window_size()
-            if dw > 0 and dh > 0:
-                self.ctx.viewport = (0, 0, dw, dh)
+            win_w, win_h = pygame.display.get_window_size()
+            if win_w > 0 and win_h > 0:
+                dw, dh = win_w, win_h
         except pygame.error:
             pass
+        self.ctx.viewport = (0, 0, dw, dh)
         self.ctx.clear(0.0, 0.0, 0.0, 1.0)
+        self.ctx.viewport = compute_letterbox_viewport(dw, dh, self.width, self.height, viewport_offset)
         self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
 
         self.scene_tex.use(location=0)
@@ -631,9 +653,21 @@ class GLRenderer:
         self.post_prog["u_holes"].value = h_pad
         self.post_vao.render()
 
-        # 5. Composite Crisp HUD Overlay
-        hud_bytes = pygame.image.tobytes(hud_surface, "RGBA", True)
-        self.hud_tex.write(hud_bytes)
+        # 5. Composite Crisp HUD Overlay (skip CPU flip; skip upload when unchanged)
+        hud_bytes = pygame.image.tobytes(hud_surface, "RGBA", False)
+        if hud_bytes != self._last_hud_bytes:
+            self.hud_tex.write(hud_bytes)
+            self._last_hud_bytes = hud_bytes
         self.hud_tex.use(location=0)
         self.hud_prog["u_hud"].value = 0
         self.hud_vao.render()
+
+    def release(self) -> None:
+        """Releases the ModernGL context so subsequent windows/tests can reinitialize cleanly."""
+        ctx = getattr(self, "ctx", None)
+        if ctx is not None:
+            try:
+                ctx.release()
+            except Exception:
+                pass
+            self.ctx = None  # type: ignore[assignment]
